@@ -30,9 +30,19 @@ public partial class InteriorPrototype
         public float floorToFloorHeight = 3.0f;
         public string societyPreset = "ClearPlot";
 
-        // Reserved for Phase 4 (250m Map Surroundings)
+        // Phase 4: 250m Map Surroundings
         public bool surroundingsEnabled = false;
         public float surroundingsRadiusMeters = 250f;
+        public string geoMapStyle = "CleanMap";
+        public string geoLocationLabel = "";
+    }
+
+    [Serializable]
+    public class OsmBuildingOverride
+    {
+        public long osmId;
+        public int floors;
+        public bool hidden;
     }
 
     [Serializable] public class SurfaceState { public string id; public Color color; }
@@ -44,6 +54,7 @@ public partial class InteriorPrototype
         public List<SurfaceState> surfaces = new List<SurfaceState>();
         public SiteEnvironmentData environment = new SiteEnvironmentData();
         public List<SocietyLayoutController.SocietyBuildingData> societyBuildings = new List<SocietyLayoutController.SocietyBuildingData>();
+        public List<OsmBuildingOverride> osmOverrides = new List<OsmBuildingOverride>();
     }
     FloorPlanEditor.Plan activeLayout;
     readonly List<string> undoStates = new List<string>();
@@ -106,6 +117,7 @@ public partial class InteriorPrototype
         var wt = GetWalkthroughController();
         var ts = GetTowerStacker();
         var soc = GetSocietyController();
+        var geo = GetGeoContextController();
         var env = sun != null ? sun.ExportState() : new SiteEnvironmentData();
         if (lc != null)
         {
@@ -127,11 +139,19 @@ public partial class InteriorPrototype
         {
             env.societyPreset = soc.ActivePreset;
         }
+        if (geo != null)
+        {
+            env.surroundingsEnabled = geo.IsGeoActive;
+            env.surroundingsRadiusMeters = geo.CurrentRadiusMeters;
+            env.geoMapStyle = geo.CurrentMapStyle;
+            env.geoLocationLabel = geo.CurrentLabel;
+        }
         var state = new ProjectData
         {
             layout = HasCustomLayout(activeLayout) ? activeLayout : null,
             environment = env,
-            societyBuildings = soc != null ? soc.ExportBuildings() : new List<SocietyLayoutController.SocietyBuildingData>()
+            societyBuildings = soc != null ? soc.ExportBuildings() : new List<SocietyLayoutController.SocietyBuildingData>(),
+            osmOverrides = geo != null ? geo.ExportOverrides() : new List<OsmBuildingOverride>()
         };
         var ids = new HashSet<string>();
         foreach (var it in items)
@@ -232,6 +252,8 @@ public partial class InteriorPrototype
             : Mathf.Clamp(env.floorToFloorHeight, 2.6f, 4.5f);
         if (string.IsNullOrEmpty(env.societyPreset)) env.societyPreset = def.societyPreset;
         env.surroundingsRadiusMeters = SanitizeFinite(env.surroundingsRadiusMeters, def.surroundingsRadiusMeters, 10f, 2000f);
+        if (string.IsNullOrEmpty(env.geoMapStyle)) env.geoMapStyle = def.geoMapStyle;
+        if (env.geoLocationLabel == null) env.geoLocationLabel = "";
     }
 
     public ProjectData ParseProject(string json, bool validateLayout = true)
@@ -257,6 +279,13 @@ public partial class InteriorPrototype
             b.floorHeight = SanitizeFinite(b.floorHeight, 3.0f, 2.4f, 6.0f);
             b.rotationY = float.IsFinite(b.rotationY) ? Mathf.Repeat(b.rotationY, 360f) : 0f;
             if (!Finite(b.color)) b.color = new Color(0.86f, 0.83f, 0.78f);
+        }
+        if (state.osmOverrides == null) state.osmOverrides = new List<OsmBuildingOverride>();
+        for (int i = state.osmOverrides.Count - 1; i >= 0; i--)
+        {
+            var ov = state.osmOverrides[i];
+            if (ov == null || ov.osmId == 0) { state.osmOverrides.RemoveAt(i); continue; }
+            ov.floors = Mathf.Clamp(ov.floors, 1, 80);
         }
         if (state.layout != null)
         {
@@ -541,6 +570,31 @@ public partial class InteriorPrototype
                 soc.ApplySocietyPreset(presetName);
             }
             if (ts != null) soc.SyncGroundElevation(ts.GroundElevationY);
+        }
+        var geo = GetGeoContextController();
+        if (geo != null && state.environment != null)
+        {
+            geo.SetMapGroundStyle(state.environment.geoMapStyle);
+            if (state.environment.surroundingsEnabled)
+            {
+                geo.ImportOverrides(state.osmOverrides);
+                if (GeoContextController.IsOfflineSampleName(state.environment.geoLocationLabel))
+                {
+                    geo.LoadOfflineSample(state.environment.geoLocationLabel);
+                }
+                else
+                {
+                    geo.LoadLocation(
+                        state.environment.latitude,
+                        state.environment.longitude,
+                        state.environment.surroundingsRadiusMeters,
+                        state.environment.geoLocationLabel);
+                }
+            }
+            else if (geo.IsGeoActive)
+            {
+                geo.ClearGeoContext();
+            }
         }
 
         wallsVisible = true;

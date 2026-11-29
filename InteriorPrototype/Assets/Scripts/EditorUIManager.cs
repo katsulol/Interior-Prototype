@@ -119,8 +119,16 @@ public class EditorUIManager : MonoBehaviour
     string lastAuditKey = "";
     bool sunlightAuditDirty = true;
 
+    // Minimal temporary Phase 4 Location & 250m Map Dev HUD (no uGUI redesign)
+    public bool showGeoDevHud = true;
+    bool geoHudCollapsed;
+    string geoQueryInput = "";
+    float geoSelectedRadius = 250f;
+    OsmBuildingHandle selectedGeoBuilding;
+
     public Rect SunDevHudRect => IsSunDevHudVisible() ? GetSunDevHudRect() : Rect.zero;
     public Rect TowerDevHudRect => IsTowerDevHudVisible() ? GetTowerDevHudRect() : Rect.zero;
+    public Rect GeoDevHudRect => IsGeoDevHudVisible() ? GetGeoDevHudRect() : Rect.zero;
 
     void Awake()
     {
@@ -137,10 +145,17 @@ public class EditorUIManager : MonoBehaviour
         {
             app.OnCameraModeChanged += OnCameraModeChanged;
             app.OnArchitectureRebuilt += MarkSunlightAuditDirty;
+            app.OnSurroundingBuildingSelected += HandleSurroundingBuildingSelected;
             var ts = app.GetTowerStacker();
             if (ts != null) ts.OnTowerChanged += OnTowerOrSocietyChanged;
             var soc = app.GetSocietyController();
             if (soc != null) soc.OnSocietyChanged += MarkSunlightAuditDirty;
+            var geo = app.GetGeoContextController();
+            if (geo != null)
+            {
+                geo.OnContextLoaded += HandleGeoContextLoaded;
+                geo.OnOverridesChanged += MarkSunlightAuditDirty;
+            }
             OnCameraModeChanged(app.CurrentCameraMode);
         }
     }
@@ -1264,13 +1279,31 @@ public class EditorUIManager : MonoBehaviour
         {
             app.OnCameraModeChanged -= OnCameraModeChanged;
             app.OnArchitectureRebuilt -= MarkSunlightAuditDirty;
+            app.OnSurroundingBuildingSelected -= HandleSurroundingBuildingSelected;
             var ts = app.GetTowerStacker();
             if (ts != null) ts.OnTowerChanged -= OnTowerOrSocietyChanged;
             var soc = app.GetSocietyController();
             if (soc != null) soc.OnSocietyChanged -= MarkSunlightAuditDirty;
+            var geo = app.GetGeoContextController();
+            if (geo != null)
+            {
+                geo.OnContextLoaded -= HandleGeoContextLoaded;
+                geo.OnOverridesChanged -= MarkSunlightAuditDirty;
+            }
         }
         CloseCatalogTray();
         if (previewStageRoot != null) Destroy(previewStageRoot);
+    }
+
+    void HandleSurroundingBuildingSelected(OsmBuildingHandle handle)
+    {
+        selectedGeoBuilding = handle;
+    }
+
+    void HandleGeoContextLoaded(GeoContextSummary summary)
+    {
+        if (summary == null) selectedGeoBuilding = null;
+        sunlightAuditDirty = true;
     }
 
     void OnTowerOrSocietyChanged(int totalFloors, int activeFloorIndex)
@@ -1679,15 +1712,41 @@ public class EditorUIManager : MonoBehaviour
         return new Rect(Screen.width - w - 12f, bottomY - h, w, h);
     }
 
+    bool IsGeoDevHudVisible()
+    {
+        if (!showGeoDevHud || app == null || app.planEditing) return false;
+        if (app.IsWalkthroughActive)
+        {
+            var wt = app.GetWalkthroughController();
+            if (wt != null && wt.IsCursorLocked) return false;
+        }
+        return app.GetGeoContextController() != null;
+    }
+
+    Rect GetGeoDevHudRect()
+    {
+        float bottomY = IsTowerDevHudVisible()
+            ? (GetTowerDevHudRect().y - 8f)
+            : (IsSunDevHudVisible() ? (GetSunDevHudRect().y - 8f) : (Screen.height - 44f));
+        if (geoHudCollapsed)
+            return new Rect(Screen.width - 116f, bottomY - 24f, 104f, 24f);
+        const float w = 470f;
+        bool hasSelection = selectedGeoBuilding != null && selectedGeoBuilding.gameObject.activeSelf;
+        float h = hasSelection ? 176f : 138f;
+        return new Rect(Screen.width - w - 12f, bottomY - h, w, h);
+    }
+
     public bool IsPointerOverSunDevHud(Vector2 inputMousePosition)
     {
         bool sunVis = IsSunDevHudVisible();
         bool towerVis = IsTowerDevHudVisible();
-        if (!sunVis && !towerVis) return false;
+        bool geoVis = IsGeoDevHudVisible();
+        if (!sunVis && !towerVis && !geoVis) return false;
         if (GUIUtility.hotControl != 0) return true;
         Vector2 guiPos = new Vector2(inputMousePosition.x, Screen.height - inputMousePosition.y);
         if (sunVis && GetSunDevHudRect().Contains(guiPos)) return true;
         if (towerVis && GetTowerDevHudRect().Contains(guiPos)) return true;
+        if (geoVis && GetGeoDevHudRect().Contains(guiPos)) return true;
         return false;
     }
 
@@ -1718,7 +1777,8 @@ public class EditorUIManager : MonoBehaviour
     {
         bool sunVis = IsSunDevHudVisible();
         bool towerVis = IsTowerDevHudVisible();
-        if (!sunVis && !towerVis) return;
+        bool geoVis = IsGeoDevHudVisible();
+        if (!sunVis && !towerVis && !geoVis) return;
 
         var sun = app.GetComponent<SunlightController>();
         if (sunVis && sun != null)
@@ -1728,6 +1788,10 @@ public class EditorUIManager : MonoBehaviour
         if (towerVis)
         {
             DrawTowerSocietyDevHud(sun);
+        }
+        if (geoVis)
+        {
+            DrawGeoDevHud();
         }
     }
 
@@ -1851,5 +1915,130 @@ public class EditorUIManager : MonoBehaviour
         GUILayout.Label(cachedSunlightSummary);
 
         GUILayout.EndArea();
+    }
+
+    void DrawGeoDevHud()
+    {
+        var geo = app.GetGeoContextController();
+        if (geo == null) return;
+
+        Rect area = GetGeoDevHudRect();
+        if (geoHudCollapsed)
+        {
+            if (GUI.Button(area, "+ 250m Map"))
+            {
+                geoHudCollapsed = false;
+            }
+            return;
+        }
+
+        GUILayout.BeginArea(area, GUI.skin.box);
+
+        GUILayout.BeginHorizontal();
+        GUILayout.Label(geo.IsGeoActive
+            ? string.Format("Location & {0:F0}m Map | {1}", geo.CurrentRadiusMeters, geo.CurrentLabel)
+            : "Location & 250m Map");
+        if (GUILayout.Button("-", GUILayout.Width(22f))) geoHudCollapsed = true;
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        geoQueryInput = GUILayout.TextField(geoQueryInput ?? "");
+        if (GUILayout.Button("Load", GUILayout.Width(52f)))
+        {
+            geo.LoadLocationFromInput(geoQueryInput, geoSelectedRadius);
+            app.CommitProjectState();
+        }
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        if (GUILayout.Button("Pune Sample"))
+        {
+            geo.LoadOfflineSample("PuneBaner");
+            app.CommitProjectState();
+        }
+        if (GUILayout.Button("Bengaluru Sample"))
+        {
+            geo.LoadOfflineSample("BengaluruWhitefield");
+            app.CommitProjectState();
+        }
+        if (GUILayout.Button("Clear", GUILayout.Width(54f)))
+        {
+            geo.ClearGeoContext();
+            app.CommitProjectState();
+        }
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        DrawRadiusPresetButton(geo, 100f);
+        DrawRadiusPresetButton(geo, 200f);
+        DrawRadiusPresetButton(geo, 250f);
+        DrawRadiusPresetButton(geo, 300f);
+        GUILayout.Space(6f);
+        DrawMapStyleButton(geo, MapTileGroundBuilder.StyleCleanMap);
+        DrawMapStyleButton(geo, MapTileGroundBuilder.StyleSatellite);
+        DrawMapStyleButton(geo, MapTileGroundBuilder.StyleClayOnly);
+        GUILayout.EndHorizontal();
+
+        GUILayout.Label(geo.LastStatus);
+
+        if (selectedGeoBuilding != null && selectedGeoBuilding.gameObject.activeSelf)
+        {
+            GUILayout.BeginHorizontal();
+            string tag = selectedGeoBuilding.isOverridden
+                ? " [Edited]"
+                : (selectedGeoBuilding.isHeightEstimated ? " [Est]" : "");
+            GUILayout.Label(selectedGeoBuilding.displayName + tag);
+            if (GUILayout.Button("-1F", GUILayout.Width(34f)))
+            {
+                geo.SetBuildingFloorsOverride(selectedGeoBuilding.osmId, selectedGeoBuilding.floors - 1);
+                app.CommitProjectState();
+            }
+            if (GUILayout.Button("+1F", GUILayout.Width(34f)))
+            {
+                geo.SetBuildingFloorsOverride(selectedGeoBuilding.osmId, selectedGeoBuilding.floors + 1);
+                app.CommitProjectState();
+            }
+            if (GUILayout.Button("+5F", GUILayout.Width(36f)))
+            {
+                geo.SetBuildingFloorsOverride(selectedGeoBuilding.osmId, selectedGeoBuilding.floors + 5);
+                app.CommitProjectState();
+            }
+            if (GUILayout.Button("Hide Building", GUILayout.Width(90f)))
+            {
+                geo.SetBuildingHidden(selectedGeoBuilding.osmId, true);
+                selectedGeoBuilding = null;
+                app.CommitProjectState();
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        GUILayout.EndArea();
+    }
+
+    void DrawRadiusPresetButton(GeoContextController geo, float radius)
+    {
+        string text = Mathf.Approximately(geoSelectedRadius, radius)
+            ? $"[{radius:F0}m]"
+            : $"{radius:F0}m";
+        if (GUILayout.Button(text, GUILayout.Width(48f)))
+        {
+            geoSelectedRadius = radius;
+            if (geo.IsGeoActive && !GeoContextController.IsOfflineSampleName(geo.CurrentLabel))
+            {
+                geo.LoadLocation(geo.CurrentLat, geo.CurrentLon, geoSelectedRadius, geo.CurrentLabel, false);
+                app.CommitProjectState();
+            }
+        }
+    }
+
+    void DrawMapStyleButton(GeoContextController geo, string style)
+    {
+        bool active = string.Equals(geo.CurrentMapStyle, style, StringComparison.OrdinalIgnoreCase);
+        string text = active ? $"[{style}]" : style;
+        if (GUILayout.Button(text))
+        {
+            geo.SetMapGroundStyle(style);
+            app.CommitProjectState();
+        }
     }
 }

@@ -40,6 +40,7 @@ public partial class InteriorPrototype : MonoBehaviour
     public bool IsTowerOverviewActive => CurrentCameraMode == CameraMode.TowerOverview;
     public event Action<CameraMode> OnCameraModeChanged;
     public event Action OnArchitectureRebuilt;
+    public event Action<OsmBuildingHandle> OnSurroundingBuildingSelected;
 
     public class SurfaceClassifier : MonoBehaviour
     {
@@ -84,6 +85,9 @@ public partial class InteriorPrototype : MonoBehaviour
     LightingAtmosphereController lightingController;
     TowerStacker towerStacker;
     SocietyLayoutController societyController;
+    GeoContextController geoContextController;
+    bool towerOverviewLeftDown;
+    Vector2 towerOverviewLeftDownPos;
     bool savedWallsVisible = true;
     CeilingRenderMode savedCeilingMode = CeilingRenderMode.ShadowsOnly;
     bool savedTopDown;
@@ -420,6 +424,15 @@ public partial class InteriorPrototype : MonoBehaviour
         {
             societyController = gameObject.AddComponent<SocietyLayoutController>();
         }
+        if (GetComponent<MapTileGroundBuilder>() == null)
+        {
+            gameObject.AddComponent<MapTileGroundBuilder>();
+        }
+        geoContextController = GetComponent<GeoContextController>();
+        if (geoContextController == null)
+        {
+            geoContextController = gameObject.AddComponent<GeoContextController>();
+        }
 
         OnCameraModeChanged += HandleCameraModeChanged;
         towerStacker.RebuildFromActivePlan(GetActivePlan(), Width, Depth, Height);
@@ -508,6 +521,10 @@ public partial class InteriorPrototype : MonoBehaviour
         {
             towerStacker.RebuildFromActivePlan(GetActivePlan(), Width, Depth, Height);
             towerStacker.ApplyVisibilityForMode(CurrentCameraMode);
+        }
+        if (geoContextController != null)
+        {
+            geoContextController.ReapplyPlotClipping();
         }
         OnArchitectureRebuilt?.Invoke();
     }
@@ -1395,12 +1412,35 @@ public partial class InteriorPrototype : MonoBehaviour
             if (Input.GetKey(KeyCode.E)) targetYaw += rotSpeed;
         }
 
-        // Disable furniture selection, placement, and wall painting while in TowerOverview
+        // Disable furniture selection, placement, and wall painting while in TowerOverview,
+        // but allow click-to-select surrounding OSM buildings on Layer 2 for height overrides.
         if (IsTowerOverviewActive)
         {
+            if (!overUI && Input.GetMouseButtonDown(0))
+            {
+                towerOverviewLeftDown = true;
+                towerOverviewLeftDownPos = Input.mousePosition;
+            }
+            if (towerOverviewLeftDown && Input.GetMouseButtonUp(0))
+            {
+                towerOverviewLeftDown = false;
+                if (!overUI && cam != null && Vector2.Distance(towerOverviewLeftDownPos, (Vector2)Input.mousePosition) < 6f)
+                {
+                    OsmBuildingHandle picked = null;
+                    if (Physics.Raycast(cam.ScreenPointToRay(Input.mousePosition), out var geoHit, 600f, SunlightAuditUtility.ObstructionLayerMask, QueryTriggerInteraction.Ignore)
+                        && geoHit.collider != null)
+                    {
+                        picked = geoHit.collider.GetComponentInParent<OsmBuildingHandle>();
+                    }
+                    var geo = GetGeoContextController();
+                    if (geo != null) geo.SetSelectedBuilding(picked);
+                    OnSurroundingBuildingSelected?.Invoke(picked);
+                }
+            }
             UpdateSelectionBox();
             return;
         }
+        towerOverviewLeftDown = false;
 
         // Focus selected item with F key
         if (selected != null && Input.GetKeyDown(KeyCode.F))
@@ -1659,6 +1699,11 @@ public partial class InteriorPrototype : MonoBehaviour
     {
         if (societyController == null) societyController = GetComponent<SocietyLayoutController>();
         return societyController;
+    }
+    public GeoContextController GetGeoContextController()
+    {
+        if (geoContextController == null) geoContextController = GetComponent<GeoContextController>();
+        return geoContextController;
     }
     public FloorPlanEditor.Plan GetActivePlan() => HasCustomLayout(activeLayout) ? activeLayout : null;
     public float GetRoomWidth() => Width;
