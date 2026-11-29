@@ -1,5 +1,5 @@
 ﻿# Complete Project Scripts Archive
-Last updated: 2026-11-29 17:44:21
+Last updated: 2026-11-29 18:02:47
 
 ## Table of Contents
 1. [Assets/Scripts/InteriorPrototype.cs](#1-assetsscriptsinteriorprototypecs)
@@ -3204,6 +3204,7 @@ public class WalkthroughController : MonoBehaviour
     private InteriorPrototype app;
     private SunlightController sun;
     private LightingAtmosphereController lighting;
+    private EditorUIManager uiManager;
 
     private GameObject playerObj;
     private CharacterController cc;
@@ -3236,6 +3237,7 @@ public class WalkthroughController : MonoBehaviour
         if (app == null) app = GetComponent<InteriorPrototype>();
         if (sun == null) sun = GetComponent<SunlightController>();
         if (lighting == null) lighting = GetComponent<LightingAtmosphereController>();
+        if (uiManager == null) uiManager = GetComponent<EditorUIManager>();
     }
 
     private void EnsurePlayerRig()
@@ -3637,7 +3639,7 @@ public class WalkthroughController : MonoBehaviour
         if (!IsActive || cc == null || playerObj == null || !playerObj.activeSelf) return;
 
         bool typing = IsTypingInUI();
-        bool pointerOverUI = EventSystem.current != null && EventSystem.current.IsPointerOverGameObject();
+        bool pointerOverUI = IsPointerOverUI();
 
         // Exit & cursor lock/unlock handling
         if (IsCursorLocked)
@@ -3809,6 +3811,18 @@ public class WalkthroughController : MonoBehaviour
     {
         Cursor.lockState = CursorLockMode.None;
         Cursor.visible = true;
+    }
+
+    private bool IsPointerOverUI()
+    {
+        if (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject())
+            return true;
+        if (GUIUtility.hotControl != 0)
+            return true;
+        if (uiManager == null) uiManager = GetComponent<EditorUIManager>();
+        if (uiManager != null && uiManager.IsPointerOverSunDevHud(Input.mousePosition))
+            return true;
+        return false;
     }
 
     private static bool IsTypingInUI()
@@ -4345,6 +4359,8 @@ public class EditorUIManager : MonoBehaviour
     public bool showSunDevHud = true;
     bool sunHudCollapsed;
     bool sunSliderDragging;
+
+    public Rect SunDevHudRect => IsSunDevHudVisible() ? GetSunDevHudRect() : Rect.zero;
 
     void Awake()
     {
@@ -5813,29 +5829,50 @@ public class EditorUIManager : MonoBehaviour
         return string.Format("{0:00}:{1:00}", hh, mm);
     }
 
-    void OnGUI()
+    bool IsSunDevHudVisible()
     {
-        if (!showSunDevHud || app == null || app.planEditing) return;
+        if (!showSunDevHud || app == null || app.planEditing) return false;
         if (app.IsWalkthroughActive)
         {
             var wt = app.GetWalkthroughController();
-            if (wt != null && wt.IsCursorLocked) return;
+            if (wt != null && wt.IsCursorLocked) return false;
         }
+        return app.GetComponent<SunlightController>() != null;
+    }
+
+    Rect GetSunDevHudRect()
+    {
+        if (sunHudCollapsed)
+            return new Rect(Screen.width - 92f, Screen.height - 72f, 80f, 24f);
+        const float w = 470f;
+        const float h = 92f;
+        return new Rect(Screen.width - w - 12f, Screen.height - h - 44f, w, h);
+    }
+
+    public bool IsPointerOverSunDevHud(Vector2 inputMousePosition)
+    {
+        if (!IsSunDevHudVisible()) return false;
+        if (GUIUtility.hotControl != 0) return true;
+        Vector2 guiPos = new Vector2(inputMousePosition.x, Screen.height - inputMousePosition.y);
+        return GetSunDevHudRect().Contains(guiPos);
+    }
+
+    void OnGUI()
+    {
+        if (!IsSunDevHudVisible()) return;
         var sun = app.GetComponent<SunlightController>();
         if (sun == null) return;
 
+        Rect area = GetSunDevHudRect();
+
         if (sunHudCollapsed)
         {
-            if (GUI.Button(new Rect(Screen.width - 92f, Screen.height - 72f, 80f, 24f), "+ Sun"))
+            if (GUI.Button(area, "+ Sun"))
             {
                 sunHudCollapsed = false;
             }
             return;
         }
-
-        const float w = 470f;
-        const float h = 92f;
-        Rect area = new Rect(Screen.width - w - 12f, Screen.height - h - 44f, w, h);
 
         GUILayout.BeginArea(area, GUI.skin.box);
 

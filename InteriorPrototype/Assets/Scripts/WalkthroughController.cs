@@ -41,6 +41,7 @@ public class WalkthroughController : MonoBehaviour
     private InteriorPrototype app;
     private SunlightController sun;
     private LightingAtmosphereController lighting;
+    private EditorUIManager uiManager;
 
     private GameObject playerObj;
     private CharacterController cc;
@@ -73,6 +74,7 @@ public class WalkthroughController : MonoBehaviour
         if (app == null) app = GetComponent<InteriorPrototype>();
         if (sun == null) sun = GetComponent<SunlightController>();
         if (lighting == null) lighting = GetComponent<LightingAtmosphereController>();
+        if (uiManager == null) uiManager = GetComponent<EditorUIManager>();
     }
 
     private void EnsurePlayerRig()
@@ -474,7 +476,7 @@ public class WalkthroughController : MonoBehaviour
         if (!IsActive || cc == null || playerObj == null || !playerObj.activeSelf) return;
 
         bool typing = IsTypingInUI();
-        bool pointerOverUI = EventSystem.current != null && EventSystem.current.IsPointerOverGameObject();
+        bool pointerOverUI = IsPointerOverUI();
 
         // Exit & cursor lock/unlock handling
         if (IsCursorLocked)
@@ -646,6 +648,18 @@ public class WalkthroughController : MonoBehaviour
     {
         Cursor.lockState = CursorLockMode.None;
         Cursor.visible = true;
+    }
+
+    private bool IsPointerOverUI()
+    {
+        if (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject())
+            return true;
+        if (GUIUtility.hotControl != 0)
+            return true;
+        if (uiManager == null) uiManager = GetComponent<EditorUIManager>();
+        if (uiManager != null && uiManager.IsPointerOverSunDevHud(Input.mousePosition))
+            return true;
+        return false;
     }
 
     private static bool IsTypingInUI()
