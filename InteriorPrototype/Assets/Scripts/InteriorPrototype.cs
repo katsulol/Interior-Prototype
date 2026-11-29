@@ -25,6 +25,17 @@ public partial class InteriorPrototype : MonoBehaviour
         Off
     }
 
+    public enum CameraMode
+    {
+        Orbit,
+        TopDown,
+        Walkthrough
+    }
+
+    public CameraMode CurrentCameraMode { get; private set; } = CameraMode.Orbit;
+    public bool IsWalkthroughActive => CurrentCameraMode == CameraMode.Walkthrough;
+    public event Action<CameraMode> OnCameraModeChanged;
+
     public class SurfaceClassifier : MonoBehaviour
     {
         public SurfaceCategory category = SurfaceCategory.Floor;
@@ -63,7 +74,13 @@ public partial class InteriorPrototype : MonoBehaviour
     readonly List<Renderer> ceilingRenderers = new List<Renderer>();
     CeilingRenderMode ceilingMode = CeilingRenderMode.ShadowsOnly;
     readonly List<Material> ownedMaterials = new List<Material>();
-    readonly Color[] palette = { new Color(.88f,.85f,.77f), new Color(.28f,.48f,.56f), new Color(.62f,.35f,.29f), new Color(.38f,.52f,.37f), Color.white, new Color(.2f,.22f,.26f) };
+    Color[] palette => LightingAtmosphereController.TropicalPaletteColors;
+    WalkthroughController walkthroughController;
+    LightingAtmosphereController lightingController;
+    bool savedWallsVisible = true;
+    CeilingRenderMode savedCeilingMode = CeilingRenderMode.ShadowsOnly;
+    bool savedTopDown;
+    int lastCameraModeSwitchFrame = -1;
     Camera cam;
     Material baseMaterial;
     Item selected, moving;
@@ -370,10 +387,20 @@ public partial class InteriorPrototype : MonoBehaviour
         foreach (Transform t in transform) if (!existing.Contains(t)) building.Add(t.gameObject);
         for (int i = 0; i < wallFaces.Count; i++) wallFaces[i].gameObject.name = "sample-face-" + i;
 
-        // Attach headless real-sunlight controller before initial history snapshot
+        // Attach headless real-sunlight, indoor lighting, and walkthrough controllers before initial history snapshot
         if (GetComponent<SunlightController>() == null)
         {
             gameObject.AddComponent<SunlightController>();
+        }
+        lightingController = GetComponent<LightingAtmosphereController>();
+        if (lightingController == null)
+        {
+            lightingController = gameObject.AddComponent<LightingAtmosphereController>();
+        }
+        walkthroughController = GetComponent<WalkthroughController>();
+        if (walkthroughController == null)
+        {
+            walkthroughController = gameObject.AddComponent<WalkthroughController>();
         }
 
         InitializeProjectHistory();
@@ -503,6 +530,7 @@ public partial class InteriorPrototype : MonoBehaviour
         sc.category = SurfaceCategory.Furniture;
         sc.surfaceId = d.id;
         Apply(it);
+        GetLightingController()?.RefreshAllLamps();
         return it;
     }
 
@@ -913,7 +941,14 @@ public partial class InteriorPrototype : MonoBehaviour
                 r.name == "Piston" || r.name == "Footrest" || (r.name.StartsWith("Arm") && it.data.kind == "Office Chair")) continue;
             if (r.sharedMaterial != null) r.sharedMaterial.color = it.data.color;
         }
-        if (it.light != null) { it.light.color = it.data.color; it.light.intensity = it.data.intensity; it.light.range = it.data.range; it.light.enabled = it.data.enabled; }
+        if (it.light != null)
+        {
+            it.light.color = it.data.color;
+            it.light.intensity = it.data.intensity;
+            it.light.range = it.data.range;
+            it.light.enabled = it.data.enabled;
+            GetLightingController()?.RefreshAllLamps();
+        }
     }
 
     ItemData Copy(ItemData d) => JsonUtility.FromJson<ItemData>(JsonUtility.ToJson(d));
@@ -921,7 +956,7 @@ public partial class InteriorPrototype : MonoBehaviour
     void BeginPlace(string kind)
     {
         CancelMove(); paintMode = false;
-        moving = Spawn(new ItemData { kind = kind, color = activeColor });
+        moving = Spawn(new ItemData { kind = kind, color = GetAdjustedActiveColor() });
         selected = moving; newPlacement = true; grabOffset = Vector3.zero;
         message = "Move cursor into room. Click to place. R: rotate. Shift: freehand. Esc: cancel.";
     }
@@ -1193,9 +1228,47 @@ public partial class InteriorPrototype : MonoBehaviour
         edges[11].localPosition = new Vector3(hx, 0, hz); edges[11].localScale = new Vector3(t, size.y, t);
     }
 
+    bool IsAnyInputFieldFocused()
+    {
+        if (GUIUtility.keyboardControl != 0) return true;
+        var es = EventSystem.current;
+        if (es != null && es.currentSelectedGameObject != null)
+        {
+            if (es.currentSelectedGameObject.GetComponent<UnityEngine.UI.InputField>() != null) return true;
+        }
+        return false;
+    }
+
+    void SyncOrbitTopDownMode()
+    {
+        if (IsWalkthroughActive) return;
+        CameraMode desired = topDown ? CameraMode.TopDown : CameraMode.Orbit;
+        if (CurrentCameraMode != desired)
+        {
+            CurrentCameraMode = desired;
+            OnCameraModeChanged?.Invoke(CurrentCameraMode);
+        }
+    }
+
     void Update()
     {
         if (cam == null || planEditing) return;
+
+        if (IsWalkthroughActive)
+        {
+            if (Time.frameCount > lastCameraModeSwitchFrame && !IsAnyInputFieldFocused() && Input.GetKeyDown(KeyCode.V))
+            {
+                ExitWalkthrough();
+            }
+            return;
+        }
+
+        if (Time.frameCount > lastCameraModeSwitchFrame && !IsAnyInputFieldFocused() && Input.GetKeyDown(KeyCode.V))
+        {
+            EnterWalkthrough();
+            return;
+        }
+
         if (Input.GetKeyDown(KeyCode.Escape)) { CancelMove(); paintMode = false; }
 
         bool overUI = (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject()) 
@@ -1206,11 +1279,13 @@ public partial class InteriorPrototype : MonoBehaviour
         {
             topDown = !topDown;
             spaceHoldTopDown = true;
+            SyncOrbitTopDownMode();
         }
         else if (Input.GetKeyUp(KeyCode.Space) && spaceHoldTopDown)
         {
             topDown = !topDown;
             spaceHoldTopDown = false;
+            SyncOrbitTopDownMode();
         }
 
         // Camera input updates target values (smoothed in LateUpdate)
@@ -1383,9 +1458,10 @@ public partial class InteriorPrototype : MonoBehaviour
                 var r = hit.collider.GetComponent<Renderer>();
                 if (wallFaces.Contains(r))
                 {
-                    if (r.sharedMaterial.color != activeColor)
+                    Color shadedColor = GetAdjustedActiveColor();
+                    if (r.sharedMaterial.color != shadedColor)
                     {
-                        r.sharedMaterial.color = activeColor;
+                        r.sharedMaterial.color = shadedColor;
                         CommitProjectState();
                         message = "Wall face painted. (Ctrl+Z to undo)";
                     }
@@ -1407,7 +1483,7 @@ public partial class InteriorPrototype : MonoBehaviour
 
     void LateUpdateCamera()
     {
-        if (cam == null) return;
+        if (cam == null || IsWalkthroughActive) return;
         currentFocus = Vector3.SmoothDamp(currentFocus, targetFocus, ref focusVelocity, 0.06f);
         currentYaw = Mathf.SmoothDampAngle(currentYaw, targetYaw, ref yawVelocity, 0.08f);
         currentPitch = Mathf.SmoothDampAngle(currentPitch, targetPitch, ref pitchVelocity, 0.08f);
@@ -1433,6 +1509,7 @@ public partial class InteriorPrototype : MonoBehaviour
         if (moving == selected) CancelMove();
         if (selected == null) return;
         items.Remove(selected); Destroy(selected.root); selected = null;
+        GetLightingController()?.RefreshAllLamps();
         CommitProjectState();
     }
 
@@ -1470,7 +1547,95 @@ public partial class InteriorPrototype : MonoBehaviour
     public void SetPaintMode(bool enabled) { CancelMove(); paintMode = enabled; }
     public Color GetCurrentActiveColor() => activeColor;
     public void SetCurrentActiveColor(Color c) => activeColor = c;
+    public Color GetAdjustedActiveColor()
+    {
+        var lc = GetLightingController();
+        return lc != null ? lc.GetAdjustedColor(activeColor) : activeColor;
+    }
     public Color[] GetPaletteColors() => palette;
+    public IReadOnlyList<Item> GetAllItems() => items;
+    public IReadOnlyList<SurfaceClassifier> GetFloorSurfaces()
+    {
+        var result = new List<SurfaceClassifier>();
+        var classifiers = GetComponentsInChildren<SurfaceClassifier>(true);
+        for (int i = 0; i < classifiers.Length; i++)
+        {
+            if (classifiers[i] != null && classifiers[i].category == SurfaceCategory.Floor)
+            {
+                result.Add(classifiers[i]);
+            }
+        }
+        return result;
+    }
+    public WalkthroughController GetWalkthroughController()
+    {
+        if (walkthroughController == null) walkthroughController = GetComponent<WalkthroughController>();
+        return walkthroughController;
+    }
+    public LightingAtmosphereController GetLightingController()
+    {
+        if (lightingController == null) lightingController = GetComponent<LightingAtmosphereController>();
+        return lightingController;
+    }
+
+    public void EnterWalkthrough()
+    {
+        if (planEditing || IsWalkthroughActive || cam == null) return;
+
+        CancelMove();
+        paintMode = false;
+        selected = null;
+        if (selectionBox != null) selectionBox.SetActive(false);
+
+        savedWallsVisible = wallsVisible;
+        savedCeilingMode = ceilingMode;
+        savedTopDown = topDown;
+        spaceHoldTopDown = false;
+
+        SetWallsVisible(true);
+        SetCeilingRenderMode(CeilingRenderMode.Visible);
+
+        cam.orthographic = false;
+        cam.fieldOfView = 65f;
+
+        if (walkthroughController == null)
+        {
+            walkthroughController = GetComponent<WalkthroughController>() ?? gameObject.AddComponent<WalkthroughController>();
+        }
+
+        Vector3 spawnPos = walkthroughController.FindBestWalkthroughSpawn(GetFloorSurfaces(), out float initialYaw);
+        CurrentCameraMode = CameraMode.Walkthrough;
+        lastCameraModeSwitchFrame = Time.frameCount;
+        walkthroughController.Activate(cam, spawnPos, initialYaw);
+        OnCameraModeChanged?.Invoke(CurrentCameraMode);
+    }
+
+    public void ExitWalkthrough()
+    {
+        if (!IsWalkthroughActive) return;
+
+        if (walkthroughController != null) walkthroughController.Deactivate();
+
+        SetWallsVisible(savedWallsVisible);
+        SetCeilingRenderMode(savedCeilingMode);
+        topDown = savedTopDown;
+
+        if (cam != null)
+        {
+            cam.fieldOfView = 60f;
+            cam.orthographic = topDown;
+        }
+
+        CurrentCameraMode = savedTopDown ? CameraMode.TopDown : CameraMode.Orbit;
+        lastCameraModeSwitchFrame = Time.frameCount;
+        OnCameraModeChanged?.Invoke(CurrentCameraMode);
+    }
+
+    public void ToggleWalkthrough()
+    {
+        if (IsWalkthroughActive) ExitWalkthrough();
+        else EnterWalkthrough();
+    }
     public int GetPositionSnapIndex() => posSnapIndex;
     public void SetPositionSnapIndex(int i) => posSnapIndex = Mathf.Clamp(i, 0, posSnapOptions.Length - 1);
     public int GetRotationSnapIndex() => rotSnapIndex;
@@ -1512,7 +1677,7 @@ public partial class InteriorPrototype : MonoBehaviour
         }
     }
     public bool GetTopDownView() => topDown;
-    public void SetTopDownView(bool td) => topDown = td;
+    public void SetTopDownView(bool td) { topDown = td; SyncOrbitTopDownMode(); }
     public void ResetCameraView() { targetFocus = new Vector3(0, 1, 0); targetDistance = 12f; targetYaw = 35f; targetPitch = 48f; }
     public void FocusOnSelected() { if (selected != null) targetFocus = selected.data.position + Vector3.up * 0.5f; }
     public void StartPlacingItem(string kind) => BeginPlace(kind);
@@ -1540,7 +1705,7 @@ public partial class InteriorPrototype : MonoBehaviour
     public void ApplyColorToSelected()
     {
         if (selected == null) return;
-        selected.data.color = activeColor;
+        selected.data.color = GetAdjustedActiveColor();
         Apply(selected);
         CommitProjectState();
     }

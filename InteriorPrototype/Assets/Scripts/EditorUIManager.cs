@@ -79,9 +79,20 @@ public class EditorUIManager : MonoBehaviour
     Text toastText;
     float toastTimer;
 
-    // Palette swatches
+    // Palette swatches & temporary Phase 2 shade controls
     Image[] paletteSwatches;
     Button paintWallButton;
+    Image shadePreviewSwatch;
+    Text shadePreviewLabel;
+    Slider shadeLightnessSlider;
+    Text shadeLightnessValue;
+    Slider shadeSaturationSlider;
+    Text shadeSaturationValue;
+
+    // Minimal temporary Phase 2 Walkthrough HUD bar
+    RectTransform walkthroughHudBar;
+    Text walkthroughLightsBtnLabel;
+    Text walkthroughKelvinBtnLabel;
 
     // High-contrast, sharp color theme
     static readonly Color BgTopBar = new Color(0.08f, 0.10f, 0.14f, 0.98f);
@@ -111,6 +122,11 @@ public class EditorUIManager : MonoBehaviour
     {
         EnsureEventSystem();
         BuildCanvasUI();
+        if (app != null)
+        {
+            app.OnCameraModeChanged += OnCameraModeChanged;
+            OnCameraModeChanged(app.CurrentCameraMode);
+        }
     }
 
     void EnsureEventSystem()
@@ -144,6 +160,7 @@ public class EditorUIManager : MonoBehaviour
         BuildBottomCatalogTray();
         BuildBottomHelpBar();
         BuildToastBanner();
+        BuildWalkthroughHudBar();
 
         SetMode(Mode.Decorate);
     }
@@ -239,6 +256,13 @@ public class EditorUIManager : MonoBehaviour
         addTopBtn("🌐 View", () => app.SetTopDownView(!app.GetTopDownView()), 70);
         addTopBtn("🎯 Reset", () => app.ResetCameraView(), 70);
         addTopBtn("🏢 Walls", () => app.SetWallsVisible(!app.GetWallsVisible()), 72);
+        var walkBtn = CreateButton("Btn_Walkthrough", top.transform, "Walkthrough (V)", () => app.ToggleWalkthrough(), ButtonActive, 12);
+        var wbrt = walkBtn.GetComponent<RectTransform>();
+        wbrt.anchorMin = new Vector2(0, 0.5f); wbrt.anchorMax = new Vector2(0, 0.5f);
+        wbrt.pivot = new Vector2(0, 0.5f);
+        wbrt.anchoredPosition = new Vector2(x, 0);
+        wbrt.sizeDelta = new Vector2(114, 36);
+        x += 120;
 
         // Snapping Toolbar on Right (anchored to top-right)
         var snapContainer = CreatePanel("SnappingBar", top.transform, Color.clear);
@@ -428,21 +452,102 @@ public class EditorUIManager : MonoBehaviour
         mh.rectTransform.anchoredPosition = new Vector2(0, -16);
         mh.rectTransform.sizeDelta = new Vector2(190, 24);
 
+        var swatches = LightingAtmosphereController.TropicalSwatches;
         var pal = app.GetPaletteColors();
         paletteSwatches = new Image[pal.Length];
         for (int i = 0; i < pal.Length; i++)
         {
             var c = pal[i];
-            float px = -54 + (i % 3) * 54;
-            float py = -54 - (i / 3) * 48;
-            var b = CreateButton("Color_" + i, matObj.transform, "", () => { app.SetCurrentActiveColor(c); ShowToast("Active color selected."); }, c);
+            string swatchName = i < swatches.Length ? swatches[i].name : ("Color " + (i + 1));
+            float px = -69 + (i % 4) * 46;
+            float py = -50 - (i / 4) * 42;
+            var b = CreateButton("Color_" + i, matObj.transform, "", () =>
+            {
+                app.SetCurrentActiveColor(c);
+                UpdateShadePreviewUI();
+                ShowToast("Selected: " + swatchName);
+            }, c);
             var rtb = b.GetComponent<RectTransform>();
             rtb.anchorMin = new Vector2(0.5f, 1); rtb.anchorMax = new Vector2(0.5f, 1);
             rtb.pivot = new Vector2(0.5f, 1);
             rtb.anchoredPosition = new Vector2(px, py);
-            rtb.sizeDelta = new Vector2(46, 40);
+            rtb.sizeDelta = new Vector2(40, 36);
             paletteSwatches[i] = b.GetComponent<Image>();
         }
+
+        // Live shade preview swatch + temporary Phase 2 HSV shade sliders
+        var previewObj = CreatePanel("ShadePreviewSwatch", matObj.transform, app.GetAdjustedActiveColor());
+        shadePreviewSwatch = previewObj.GetComponent<Image>();
+        var pvrt = previewObj.GetComponent<RectTransform>();
+        pvrt.anchorMin = new Vector2(0.5f, 1); pvrt.anchorMax = new Vector2(0.5f, 1);
+        pvrt.pivot = new Vector2(0.5f, 1);
+        pvrt.anchoredPosition = new Vector2(0, -140);
+        pvrt.sizeDelta = new Vector2(180, 24);
+
+        shadePreviewLabel = CreateText("ShadePreviewLabel", previewObj.transform, "PREVIEW", 11, TextAnchor.MiddleCenter, new Color(0.12f, 0.14f, 0.18f, 1f), FontStyle.Bold);
+        var pvlrt = shadePreviewLabel.rectTransform;
+        pvlrt.anchorMin = Vector2.zero; pvlrt.anchorMax = Vector2.one;
+        pvlrt.sizeDelta = Vector2.zero;
+
+        var shadeLbl = CreateText("ShadeLightnessLbl", matObj.transform, "Shade (Light/Dark)", 11, TextAnchor.MiddleLeft, TextMuted);
+        shadeLbl.rectTransform.anchorMin = new Vector2(0.5f, 1); shadeLbl.rectTransform.anchorMax = new Vector2(0.5f, 1);
+        shadeLbl.rectTransform.pivot = new Vector2(0.5f, 1);
+        shadeLbl.rectTransform.anchoredPosition = new Vector2(-24, -170);
+        shadeLbl.rectTransform.sizeDelta = new Vector2(132, 16);
+
+        shadeLightnessValue = CreateText("ShadeLightnessVal", matObj.transform, "+0.00", 11, TextAnchor.MiddleRight, TextWhite, FontStyle.Bold);
+        shadeLightnessValue.rectTransform.anchorMin = new Vector2(0.5f, 1); shadeLightnessValue.rectTransform.anchorMax = new Vector2(0.5f, 1);
+        shadeLightnessValue.rectTransform.pivot = new Vector2(0.5f, 1);
+        shadeLightnessValue.rectTransform.anchoredPosition = new Vector2(66, -170);
+        shadeLightnessValue.rectTransform.sizeDelta = new Vector2(48, 16);
+
+        shadeLightnessSlider = CreateSlider("ShadeLightnessSlider", matObj.transform, -0.25f, 0.25f, 0f, (val) =>
+        {
+            var lc = app.GetLightingController();
+            if (lc != null) lc.SetShadeAdjustments(val, lc.SaturationScale);
+            UpdateShadePreviewUI();
+        });
+        var slsRt = shadeLightnessSlider.GetComponent<RectTransform>();
+        slsRt.anchorMin = new Vector2(0.5f, 1); slsRt.anchorMax = new Vector2(0.5f, 1);
+        slsRt.pivot = new Vector2(0.5f, 1);
+        slsRt.anchoredPosition = new Vector2(0, -190);
+        slsRt.sizeDelta = new Vector2(180, 18);
+
+        var satLbl = CreateText("ShadeSatLbl", matObj.transform, "Intensity (Saturation)", 11, TextAnchor.MiddleLeft, TextMuted);
+        satLbl.rectTransform.anchorMin = new Vector2(0.5f, 1); satLbl.rectTransform.anchorMax = new Vector2(0.5f, 1);
+        satLbl.rectTransform.pivot = new Vector2(0.5f, 1);
+        satLbl.rectTransform.anchoredPosition = new Vector2(-24, -214);
+        satLbl.rectTransform.sizeDelta = new Vector2(132, 16);
+
+        shadeSaturationValue = CreateText("ShadeSatVal", matObj.transform, "1.00x", 11, TextAnchor.MiddleRight, TextWhite, FontStyle.Bold);
+        shadeSaturationValue.rectTransform.anchorMin = new Vector2(0.5f, 1); shadeSaturationValue.rectTransform.anchorMax = new Vector2(0.5f, 1);
+        shadeSaturationValue.rectTransform.pivot = new Vector2(0.5f, 1);
+        shadeSaturationValue.rectTransform.anchoredPosition = new Vector2(66, -214);
+        shadeSaturationValue.rectTransform.sizeDelta = new Vector2(48, 16);
+
+        shadeSaturationSlider = CreateSlider("ShadeSaturationSlider", matObj.transform, 0.4f, 1.4f, 1.0f, (val) =>
+        {
+            var lc = app.GetLightingController();
+            if (lc != null) lc.SetShadeAdjustments(lc.LightnessOffset, val);
+            UpdateShadePreviewUI();
+        });
+        var sssRt = shadeSaturationSlider.GetComponent<RectTransform>();
+        sssRt.anchorMin = new Vector2(0.5f, 1); sssRt.anchorMax = new Vector2(0.5f, 1);
+        sssRt.pivot = new Vector2(0.5f, 1);
+        sssRt.anchoredPosition = new Vector2(0, -234);
+        sssRt.sizeDelta = new Vector2(180, 18);
+
+        var resetShadeBtn = CreateButton("ResetShadeBtn", matObj.transform, "Reset Shade", () =>
+        {
+            var lc = app.GetLightingController();
+            if (lc != null) lc.ResetShadeAdjustments();
+            UpdateShadePreviewUI();
+        }, ButtonNormal, 11);
+        var rsbrt = resetShadeBtn.GetComponent<RectTransform>();
+        rsbrt.anchorMin = new Vector2(0.5f, 1); rsbrt.anchorMax = new Vector2(0.5f, 1);
+        rsbrt.pivot = new Vector2(0.5f, 1);
+        rsbrt.anchoredPosition = new Vector2(0, -258);
+        rsbrt.sizeDelta = new Vector2(180, 26);
 
         paintWallButton = CreateButton("PaintWallBtn", matObj.transform, "🖌️ Paint Wall Faces", () =>
         {
@@ -452,13 +557,15 @@ public class EditorUIManager : MonoBehaviour
         var pwrt = paintWallButton.GetComponent<RectTransform>();
         pwrt.anchorMin = new Vector2(0.5f, 1); pwrt.anchorMax = new Vector2(0.5f, 1);
         pwrt.pivot = new Vector2(0.5f, 1);
-        pwrt.anchoredPosition = new Vector2(0, -160); pwrt.sizeDelta = new Vector2(180, 42);
+        pwrt.anchoredPosition = new Vector2(0, -296); pwrt.sizeDelta = new Vector2(180, 42);
 
         var impBtn = CreateButton("ImportOldDeco", matObj.transform, "📂 Import Old Deco", () => { app.SendMessage("Load"); ShowToast("Imported legacy decoration file."); }, ButtonNormal, 13);
         var imprt = impBtn.GetComponent<RectTransform>();
         imprt.anchorMin = new Vector2(0.5f, 1); imprt.anchorMax = new Vector2(0.5f, 1);
         imprt.pivot = new Vector2(0.5f, 1);
-        imprt.anchoredPosition = new Vector2(0, -212); imprt.sizeDelta = new Vector2(180, 38);
+        imprt.anchoredPosition = new Vector2(0, -348); imprt.sizeDelta = new Vector2(180, 38);
+
+        UpdateShadePreviewUI();
     }
 
     void BuildInspectorPanel()
@@ -1137,10 +1244,104 @@ public class EditorUIManager : MonoBehaviour
 
     void OnDestroy()
     {
+        if (app != null) app.OnCameraModeChanged -= OnCameraModeChanged;
         CloseCatalogTray();
         if (previewStageRoot != null) Destroy(previewStageRoot);
     }
     #endregion
+
+    void UpdateShadePreviewUI()
+    {
+        if (app == null) return;
+        Color adjusted = app.GetAdjustedActiveColor();
+        if (shadePreviewSwatch != null) shadePreviewSwatch.color = adjusted;
+        if (shadePreviewLabel != null)
+        {
+            float lum = 0.299f * adjusted.r + 0.587f * adjusted.g + 0.114f * adjusted.b;
+            shadePreviewLabel.color = lum > 0.55f ? new Color(0.10f, 0.12f, 0.16f, 1f) : TextWhite;
+            shadePreviewLabel.text = "#" + ColorUtility.ToHtmlStringRGB(adjusted);
+        }
+        var lc = app.GetLightingController();
+        if (lc != null)
+        {
+            if (shadeLightnessSlider != null) shadeLightnessSlider.SetValueWithoutNotify(lc.LightnessOffset);
+            if (shadeLightnessValue != null) shadeLightnessValue.text = string.Format("{0:+0.00;-0.00;+0.00}", lc.LightnessOffset);
+            if (shadeSaturationSlider != null) shadeSaturationSlider.SetValueWithoutNotify(lc.SaturationScale);
+            if (shadeSaturationValue != null) shadeSaturationValue.text = string.Format("{0:0.00}x", lc.SaturationScale);
+        }
+    }
+
+    void BuildWalkthroughHudBar()
+    {
+        var bar = CreatePanel("WalkthroughHudBar", canvasObj.transform, new Color(0.06f, 0.08f, 0.12f, 0.78f));
+        walkthroughHudBar = bar.GetComponent<RectTransform>();
+        walkthroughHudBar.anchorMin = new Vector2(0.5f, 1);
+        walkthroughHudBar.anchorMax = new Vector2(0.5f, 1);
+        walkthroughHudBar.pivot = new Vector2(0.5f, 1);
+        walkthroughHudBar.anchoredPosition = new Vector2(0, -10);
+        walkthroughHudBar.sizeDelta = new Vector2(960, 40);
+
+        var hint = CreateText("WalkthroughHint", bar.transform,
+            "WALKTHROUGH | WASD: Walk | Click/Right-Drag: Look | Tab: Free Cursor | [/]: Sun | L: Lights | V / Esc: Exit",
+            11, TextAnchor.MiddleLeft, TextWhite, FontStyle.Normal);
+        var hrt = hint.rectTransform;
+        hrt.anchorMin = new Vector2(0, 0); hrt.anchorMax = new Vector2(1, 1);
+        hrt.offsetMin = new Vector2(12, 0);
+        hrt.offsetMax = new Vector2(-268, 0);
+
+        var lightsBtn = CreateButton("WalkthroughLightsBtn", bar.transform, "Lights: ON", () =>
+        {
+            var lc = app.GetLightingController();
+            if (lc != null)
+            {
+                lc.ToggleMasterLights();
+                app.CommitProjectState();
+            }
+        }, ButtonNormal, 11);
+        var lrt = lightsBtn.GetComponent<RectTransform>();
+        lrt.anchorMin = new Vector2(1, 0.5f); lrt.anchorMax = new Vector2(1, 0.5f);
+        lrt.pivot = new Vector2(1, 0.5f);
+        lrt.anchoredPosition = new Vector2(-176, 0);
+        lrt.sizeDelta = new Vector2(86, 28);
+        walkthroughLightsBtnLabel = lightsBtn.GetComponentInChildren<Text>();
+
+        var kelvinBtn = CreateButton("WalkthroughKelvinBtn", bar.transform, "2700K", () =>
+        {
+            var lc = app.GetLightingController();
+            if (lc != null)
+            {
+                lc.CycleKelvinPreset();
+                app.CommitProjectState();
+            }
+        }, ButtonNormal, 11);
+        var krt = kelvinBtn.GetComponent<RectTransform>();
+        krt.anchorMin = new Vector2(1, 0.5f); krt.anchorMax = new Vector2(1, 0.5f);
+        krt.pivot = new Vector2(1, 0.5f);
+        krt.anchoredPosition = new Vector2(-78, 0);
+        krt.sizeDelta = new Vector2(92, 28);
+        walkthroughKelvinBtnLabel = kelvinBtn.GetComponentInChildren<Text>();
+
+        var exitBtn = CreateButton("WalkthroughExitBtn", bar.transform, "Exit", () => app.ExitWalkthrough(), ButtonDanger, 11);
+        var ert = exitBtn.GetComponent<RectTransform>();
+        ert.anchorMin = new Vector2(1, 0.5f); ert.anchorMax = new Vector2(1, 0.5f);
+        ert.pivot = new Vector2(1, 0.5f);
+        ert.anchoredPosition = new Vector2(-10, 0);
+        ert.sizeDelta = new Vector2(62, 28);
+
+        walkthroughHudBar.gameObject.SetActive(false);
+    }
+
+    void OnCameraModeChanged(InteriorPrototype.CameraMode mode)
+    {
+        bool wt = mode == InteriorPrototype.CameraMode.Walkthrough;
+        if (wt) CloseCatalogTray();
+        if (topBar != null) topBar.gameObject.SetActive(!wt);
+        if (modeSidebar != null) modeSidebar.gameObject.SetActive(!wt);
+        if (modeContent != null) modeContent.gameObject.SetActive(!wt);
+        if (bottomHelpBar != null) bottomHelpBar.gameObject.SetActive(!wt);
+        if (inspectorPanel != null && wt) inspectorPanel.gameObject.SetActive(false);
+        if (walkthroughHudBar != null) walkthroughHudBar.gameObject.SetActive(wt);
+    }
 
     void BuildBottomHelpBar()
     {
@@ -1205,6 +1406,22 @@ public class EditorUIManager : MonoBehaviour
         if (dirtyIndicator != null)
         {
             dirtyIndicator.gameObject.SetActive(app.isDirty);
+        }
+
+        // Walkthrough HUD quick button labels
+        if (app.IsWalkthroughActive)
+        {
+            var lc = app.GetLightingController();
+            if (lc != null)
+            {
+                if (walkthroughLightsBtnLabel != null)
+                    walkthroughLightsBtnLabel.text = lc.MasterLightsOn ? "Lights: ON" : "Lights: OFF";
+                if (walkthroughKelvinBtnLabel != null)
+                    walkthroughKelvinBtnLabel.text = string.Format("{0:F0}K", lc.ColorTemperatureKelvin);
+            }
+            if (inspectorPanel != null && inspectorPanel.gameObject.activeSelf)
+                inspectorPanel.gameObject.SetActive(false);
+            return;
         }
 
         // Paint button active state
@@ -1317,7 +1534,7 @@ public class EditorUIManager : MonoBehaviour
 
     void HandleSunlightDevHotkeys()
     {
-        if (app == null || app.planEditing || IsInputFieldFocused()) return;
+        if (app == null || app.planEditing || app.IsWalkthroughActive || IsInputFieldFocused()) return;
 
         var sun = app.GetComponent<SunlightController>();
         bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
@@ -1364,6 +1581,11 @@ public class EditorUIManager : MonoBehaviour
     void OnGUI()
     {
         if (!showSunDevHud || app == null || app.planEditing) return;
+        if (app.IsWalkthroughActive)
+        {
+            var wt = app.GetWalkthroughController();
+            if (wt != null && wt.IsCursorLocked) return;
+        }
         var sun = app.GetComponent<SunlightController>();
         if (sun == null) return;
 
