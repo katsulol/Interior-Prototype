@@ -23,6 +23,7 @@ public class SocietyLayoutController : MonoBehaviour
         public float floorHeight = 3.0f;
         public float rotationY = 0f;
         public Color color = new Color(0.86f, 0.83f, 0.78f);
+        public bool isPresetBuilding = false;
     }
 
     public static readonly string[] PresetNames = { "ClearPlot", "HighRiseSociety", "DenseUrban" };
@@ -66,6 +67,9 @@ public class SocietyLayoutController : MonoBehaviour
     Transform buildingsRoot;
     TowerStacker towerStacker;
     bool subscribedToTower;
+    bool manualPresetVisible = true;
+
+    public bool ManualPresetVisible => manualPresetVisible;
 
     readonly List<SocietyBuildingData> buildings = new List<SocietyBuildingData>();
     readonly Dictionary<string, GameObject> buildingObjects = new Dictionary<string, GameObject>();
@@ -153,7 +157,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 0,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = ParkLawnColor
+                color = ParkLawnColor,
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -166,7 +171,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 30,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.86f, 0.83f, 0.78f)
+                color = new Color(0.86f, 0.83f, 0.78f),
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -179,7 +185,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 35,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.84f, 0.80f, 0.75f)
+                color = new Color(0.84f, 0.80f, 0.75f),
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -192,7 +199,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 22,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.87f, 0.84f, 0.79f)
+                color = new Color(0.87f, 0.84f, 0.79f),
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -205,7 +213,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 3,
                 floorHeight = 3.2f,
                 rotationY = 0f,
-                color = new Color(0.82f, 0.77f, 0.71f)
+                color = new Color(0.82f, 0.77f, 0.71f),
+                isPresetBuilding = true
             });
         }
         else if (canonical == "DenseUrban")
@@ -221,7 +230,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 28,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.84f, 0.81f, 0.76f)
+                color = new Color(0.84f, 0.81f, 0.76f),
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -234,7 +244,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 32,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.82f, 0.79f, 0.74f)
+                color = new Color(0.82f, 0.79f, 0.74f),
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -247,7 +258,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 24,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.86f, 0.83f, 0.78f)
+                color = new Color(0.86f, 0.83f, 0.78f),
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -260,7 +272,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 20,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.85f, 0.82f, 0.77f)
+                color = new Color(0.85f, 0.82f, 0.77f),
+                isPresetBuilding = true
             });
         }
 
@@ -334,6 +347,24 @@ public class SocietyLayoutController : MonoBehaviour
         Physics.SyncTransforms();
         OnSocietyChanged?.Invoke();
         return true;
+    }
+
+    public void SetManualPresetVisible(bool visible)
+    {
+        if (manualPresetVisible == visible) return;
+        manualPresetVisible = visible;
+
+        for (int i = 0; i < buildings.Count; i++)
+        {
+            var b = buildings[i];
+            if (b != null && b.isPresetBuilding && buildingObjects.TryGetValue(b.id, out GameObject go) && go != null)
+            {
+                go.SetActive(visible);
+            }
+        }
+
+        Physics.SyncTransforms();
+        OnSocietyChanged?.Invoke();
     }
 
     public void ClearBuildings()
@@ -479,6 +510,11 @@ public class SocietyLayoutController : MonoBehaviour
         else
         {
             BuildMassingVisual(data);
+        }
+
+        if (data.isPresetBuilding && !manualPresetVisible && buildingObjects.TryGetValue(data.id, out GameObject go) && go != null)
+        {
+            go.SetActive(false);
         }
     }
 
@@ -828,9 +864,12 @@ public class SocietyLayoutController : MonoBehaviour
             col.a = 1f;
         }
 
+        string cleanId = string.IsNullOrWhiteSpace(src.id) ? Guid.NewGuid().ToString("N") : src.id.Trim();
+        bool isPreset = src.isPresetBuilding || cleanId.StartsWith("preset-", StringComparison.OrdinalIgnoreCase);
+
         return new SocietyBuildingData
         {
-            id = string.IsNullOrWhiteSpace(src.id) ? Guid.NewGuid().ToString("N") : src.id.Trim(),
+            id = cleanId,
             label = string.IsNullOrWhiteSpace(src.label) ? kind : src.label.Trim(),
             kind = kind,
             offsetXZ = new Vector2(ox, oz),
@@ -839,7 +878,8 @@ public class SocietyLayoutController : MonoBehaviour
             floors = floors,
             floorHeight = fh,
             rotationY = rot,
-            color = col
+            color = col,
+            isPresetBuilding = isPreset
         };
     }
 
@@ -856,7 +896,8 @@ public class SocietyLayoutController : MonoBehaviour
             floors = src.floors,
             floorHeight = src.floorHeight,
             rotationY = src.rotationY,
-            color = src.color
+            color = src.color,
+            isPresetBuilding = src.isPresetBuilding
         };
     }
 

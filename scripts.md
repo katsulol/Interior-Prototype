@@ -1,5 +1,5 @@
 ﻿# Complete Project Scripts Archive
-Last updated: 2026-11-29 18:48:01
+Last updated: 2026-11-30 00:16:12
 
 ## Table of Contents
 1. [Assets/Scripts/InteriorPrototype.cs](#1-assetsscriptsinteriorprototypecs)
@@ -17,6 +17,12 @@ Last updated: 2026-11-29 18:48:01
 13. [Assets/Editor/Phase1VerifyTools.cs](#13-assetseditorphase1verifytoolscs)
 14. [Assets/Editor/Phase2VerifyTools.cs](#14-assetseditorphase2verifytoolscs)
 15. [Assets/Editor/Phase3VerifyTools.cs](#15-assetseditorphase3verifytoolscs)
+16. [Assets/Scripts/GeoMath.cs](#16-assetsscriptsgeomathcs)
+17. [Assets/Scripts/PolygonExtruder.cs](#17-assetsscriptspolygonextrudercs)
+18. [Assets/Scripts/OsmDataClient.cs](#18-assetsscriptsosmdataclientcs)
+19. [Assets/Scripts/MapTileGroundBuilder.cs](#19-assetsscriptsmaptilegroundbuildercs)
+20. [Assets/Scripts/GeoContextController.cs](#20-assetsscriptsgeocontextcontrollercs)
+21. [Assets/Editor/Phase4VerifyTools.cs](#21-assetseditorphase4verifytoolscs)
 
 ---
 
@@ -64,6 +70,7 @@ public partial class InteriorPrototype : MonoBehaviour
     public bool IsTowerOverviewActive => CurrentCameraMode == CameraMode.TowerOverview;
     public event Action<CameraMode> OnCameraModeChanged;
     public event Action OnArchitectureRebuilt;
+    public event Action<OsmBuildingHandle> OnSurroundingBuildingSelected;
 
     public class SurfaceClassifier : MonoBehaviour
     {
@@ -108,6 +115,9 @@ public partial class InteriorPrototype : MonoBehaviour
     LightingAtmosphereController lightingController;
     TowerStacker towerStacker;
     SocietyLayoutController societyController;
+    GeoContextController geoContextController;
+    bool towerOverviewLeftDown;
+    Vector2 towerOverviewLeftDownPos;
     bool savedWallsVisible = true;
     CeilingRenderMode savedCeilingMode = CeilingRenderMode.ShadowsOnly;
     bool savedTopDown;
@@ -444,6 +454,15 @@ public partial class InteriorPrototype : MonoBehaviour
         {
             societyController = gameObject.AddComponent<SocietyLayoutController>();
         }
+        if (GetComponent<MapTileGroundBuilder>() == null)
+        {
+            gameObject.AddComponent<MapTileGroundBuilder>();
+        }
+        geoContextController = GetComponent<GeoContextController>();
+        if (geoContextController == null)
+        {
+            geoContextController = gameObject.AddComponent<GeoContextController>();
+        }
 
         OnCameraModeChanged += HandleCameraModeChanged;
         towerStacker.RebuildFromActivePlan(GetActivePlan(), Width, Depth, Height);
@@ -532,6 +551,10 @@ public partial class InteriorPrototype : MonoBehaviour
         {
             towerStacker.RebuildFromActivePlan(GetActivePlan(), Width, Depth, Height);
             towerStacker.ApplyVisibilityForMode(CurrentCameraMode);
+        }
+        if (geoContextController != null)
+        {
+            geoContextController.ReapplyPlotClipping();
         }
         OnArchitectureRebuilt?.Invoke();
     }
@@ -1419,12 +1442,35 @@ public partial class InteriorPrototype : MonoBehaviour
             if (Input.GetKey(KeyCode.E)) targetYaw += rotSpeed;
         }
 
-        // Disable furniture selection, placement, and wall painting while in TowerOverview
+        // Disable furniture selection, placement, and wall painting while in TowerOverview,
+        // but allow click-to-select surrounding OSM buildings on Layer 2 for height overrides.
         if (IsTowerOverviewActive)
         {
+            if (!overUI && Input.GetMouseButtonDown(0))
+            {
+                towerOverviewLeftDown = true;
+                towerOverviewLeftDownPos = Input.mousePosition;
+            }
+            if (towerOverviewLeftDown && Input.GetMouseButtonUp(0))
+            {
+                towerOverviewLeftDown = false;
+                if (!overUI && cam != null && Vector2.Distance(towerOverviewLeftDownPos, (Vector2)Input.mousePosition) < 6f)
+                {
+                    OsmBuildingHandle picked = null;
+                    if (Physics.Raycast(cam.ScreenPointToRay(Input.mousePosition), out var geoHit, 600f, SunlightAuditUtility.ObstructionLayerMask, QueryTriggerInteraction.Ignore)
+                        && geoHit.collider != null)
+                    {
+                        picked = geoHit.collider.GetComponentInParent<OsmBuildingHandle>();
+                    }
+                    var geo = GetGeoContextController();
+                    if (geo != null) geo.SetSelectedBuilding(picked);
+                    OnSurroundingBuildingSelected?.Invoke(picked);
+                }
+            }
             UpdateSelectionBox();
             return;
         }
+        towerOverviewLeftDown = false;
 
         // Focus selected item with F key
         if (selected != null && Input.GetKeyDown(KeyCode.F))
@@ -1683,6 +1729,11 @@ public partial class InteriorPrototype : MonoBehaviour
     {
         if (societyController == null) societyController = GetComponent<SocietyLayoutController>();
         return societyController;
+    }
+    public GeoContextController GetGeoContextController()
+    {
+        if (geoContextController == null) geoContextController = GetComponent<GeoContextController>();
+        return geoContextController;
     }
     public FloorPlanEditor.Plan GetActivePlan() => HasCustomLayout(activeLayout) ? activeLayout : null;
     public float GetRoomWidth() => Width;
@@ -2155,9 +2206,19 @@ public partial class InteriorPrototype
         public float floorToFloorHeight = 3.0f;
         public string societyPreset = "ClearPlot";
 
-        // Reserved for Phase 4 (250m Map Surroundings)
+        // Phase 4: 250m Map Surroundings
         public bool surroundingsEnabled = false;
         public float surroundingsRadiusMeters = 250f;
+        public string geoMapStyle = "CleanMap";
+        public string geoLocationLabel = "";
+    }
+
+    [Serializable]
+    public class OsmBuildingOverride
+    {
+        public long osmId;
+        public int floors;
+        public bool hidden;
     }
 
     [Serializable] public class SurfaceState { public string id; public Color color; }
@@ -2169,6 +2230,7 @@ public partial class InteriorPrototype
         public List<SurfaceState> surfaces = new List<SurfaceState>();
         public SiteEnvironmentData environment = new SiteEnvironmentData();
         public List<SocietyLayoutController.SocietyBuildingData> societyBuildings = new List<SocietyLayoutController.SocietyBuildingData>();
+        public List<OsmBuildingOverride> osmOverrides = new List<OsmBuildingOverride>();
     }
     FloorPlanEditor.Plan activeLayout;
     readonly List<string> undoStates = new List<string>();
@@ -2231,6 +2293,7 @@ public partial class InteriorPrototype
         var wt = GetWalkthroughController();
         var ts = GetTowerStacker();
         var soc = GetSocietyController();
+        var geo = GetGeoContextController();
         var env = sun != null ? sun.ExportState() : new SiteEnvironmentData();
         if (lc != null)
         {
@@ -2252,11 +2315,19 @@ public partial class InteriorPrototype
         {
             env.societyPreset = soc.ActivePreset;
         }
+        if (geo != null)
+        {
+            env.surroundingsEnabled = geo.IsGeoActive;
+            env.surroundingsRadiusMeters = geo.CurrentRadiusMeters;
+            env.geoMapStyle = geo.CurrentMapStyle;
+            env.geoLocationLabel = geo.CurrentLabel;
+        }
         var state = new ProjectData
         {
             layout = HasCustomLayout(activeLayout) ? activeLayout : null,
             environment = env,
-            societyBuildings = soc != null ? soc.ExportBuildings() : new List<SocietyLayoutController.SocietyBuildingData>()
+            societyBuildings = soc != null ? soc.ExportBuildings() : new List<SocietyLayoutController.SocietyBuildingData>(),
+            osmOverrides = geo != null ? geo.ExportOverrides() : new List<OsmBuildingOverride>()
         };
         var ids = new HashSet<string>();
         foreach (var it in items)
@@ -2357,6 +2428,8 @@ public partial class InteriorPrototype
             : Mathf.Clamp(env.floorToFloorHeight, 2.6f, 4.5f);
         if (string.IsNullOrEmpty(env.societyPreset)) env.societyPreset = def.societyPreset;
         env.surroundingsRadiusMeters = SanitizeFinite(env.surroundingsRadiusMeters, def.surroundingsRadiusMeters, 10f, 2000f);
+        if (string.IsNullOrEmpty(env.geoMapStyle)) env.geoMapStyle = def.geoMapStyle;
+        if (env.geoLocationLabel == null) env.geoLocationLabel = "";
     }
 
     public ProjectData ParseProject(string json, bool validateLayout = true)
@@ -2382,6 +2455,13 @@ public partial class InteriorPrototype
             b.floorHeight = SanitizeFinite(b.floorHeight, 3.0f, 2.4f, 6.0f);
             b.rotationY = float.IsFinite(b.rotationY) ? Mathf.Repeat(b.rotationY, 360f) : 0f;
             if (!Finite(b.color)) b.color = new Color(0.86f, 0.83f, 0.78f);
+        }
+        if (state.osmOverrides == null) state.osmOverrides = new List<OsmBuildingOverride>();
+        for (int i = state.osmOverrides.Count - 1; i >= 0; i--)
+        {
+            var ov = state.osmOverrides[i];
+            if (ov == null || ov.osmId == 0) { state.osmOverrides.RemoveAt(i); continue; }
+            ov.floors = Mathf.Clamp(ov.floors, 1, 80);
         }
         if (state.layout != null)
         {
@@ -2666,6 +2746,31 @@ public partial class InteriorPrototype
                 soc.ApplySocietyPreset(presetName);
             }
             if (ts != null) soc.SyncGroundElevation(ts.GroundElevationY);
+        }
+        var geo = GetGeoContextController();
+        if (geo != null && state.environment != null)
+        {
+            geo.SetMapGroundStyle(state.environment.geoMapStyle);
+            if (state.environment.surroundingsEnabled)
+            {
+                geo.ImportOverrides(state.osmOverrides);
+                if (GeoContextController.IsOfflineSampleName(state.environment.geoLocationLabel))
+                {
+                    geo.LoadOfflineSample(state.environment.geoLocationLabel);
+                }
+                else
+                {
+                    geo.LoadLocation(
+                        state.environment.latitude,
+                        state.environment.longitude,
+                        state.environment.surroundingsRadiusMeters,
+                        state.environment.geoLocationLabel);
+                }
+            }
+            else if (geo.IsGeoActive)
+            {
+                geo.ClearGeoContext();
+            }
         }
 
         wallsVisible = true;
@@ -5378,6 +5483,7 @@ public class SocietyLayoutController : MonoBehaviour
         public float floorHeight = 3.0f;
         public float rotationY = 0f;
         public Color color = new Color(0.86f, 0.83f, 0.78f);
+        public bool isPresetBuilding = false;
     }
 
     public static readonly string[] PresetNames = { "ClearPlot", "HighRiseSociety", "DenseUrban" };
@@ -5421,6 +5527,9 @@ public class SocietyLayoutController : MonoBehaviour
     Transform buildingsRoot;
     TowerStacker towerStacker;
     bool subscribedToTower;
+    bool manualPresetVisible = true;
+
+    public bool ManualPresetVisible => manualPresetVisible;
 
     readonly List<SocietyBuildingData> buildings = new List<SocietyBuildingData>();
     readonly Dictionary<string, GameObject> buildingObjects = new Dictionary<string, GameObject>();
@@ -5508,7 +5617,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 0,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = ParkLawnColor
+                color = ParkLawnColor,
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -5521,7 +5631,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 30,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.86f, 0.83f, 0.78f)
+                color = new Color(0.86f, 0.83f, 0.78f),
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -5534,7 +5645,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 35,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.84f, 0.80f, 0.75f)
+                color = new Color(0.84f, 0.80f, 0.75f),
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -5547,7 +5659,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 22,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.87f, 0.84f, 0.79f)
+                color = new Color(0.87f, 0.84f, 0.79f),
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -5560,7 +5673,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 3,
                 floorHeight = 3.2f,
                 rotationY = 0f,
-                color = new Color(0.82f, 0.77f, 0.71f)
+                color = new Color(0.82f, 0.77f, 0.71f),
+                isPresetBuilding = true
             });
         }
         else if (canonical == "DenseUrban")
@@ -5576,7 +5690,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 28,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.84f, 0.81f, 0.76f)
+                color = new Color(0.84f, 0.81f, 0.76f),
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -5589,7 +5704,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 32,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.82f, 0.79f, 0.74f)
+                color = new Color(0.82f, 0.79f, 0.74f),
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -5602,7 +5718,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 24,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.86f, 0.83f, 0.78f)
+                color = new Color(0.86f, 0.83f, 0.78f),
+                isPresetBuilding = true
             });
             AddBuildingInternal(new SocietyBuildingData
             {
@@ -5615,7 +5732,8 @@ public class SocietyLayoutController : MonoBehaviour
                 floors = 20,
                 floorHeight = 3.0f,
                 rotationY = 0f,
-                color = new Color(0.85f, 0.82f, 0.77f)
+                color = new Color(0.85f, 0.82f, 0.77f),
+                isPresetBuilding = true
             });
         }
 
@@ -5689,6 +5807,24 @@ public class SocietyLayoutController : MonoBehaviour
         Physics.SyncTransforms();
         OnSocietyChanged?.Invoke();
         return true;
+    }
+
+    public void SetManualPresetVisible(bool visible)
+    {
+        if (manualPresetVisible == visible) return;
+        manualPresetVisible = visible;
+
+        for (int i = 0; i < buildings.Count; i++)
+        {
+            var b = buildings[i];
+            if (b != null && b.isPresetBuilding && buildingObjects.TryGetValue(b.id, out GameObject go) && go != null)
+            {
+                go.SetActive(visible);
+            }
+        }
+
+        Physics.SyncTransforms();
+        OnSocietyChanged?.Invoke();
     }
 
     public void ClearBuildings()
@@ -5834,6 +5970,11 @@ public class SocietyLayoutController : MonoBehaviour
         else
         {
             BuildMassingVisual(data);
+        }
+
+        if (data.isPresetBuilding && !manualPresetVisible && buildingObjects.TryGetValue(data.id, out GameObject go) && go != null)
+        {
+            go.SetActive(false);
         }
     }
 
@@ -6183,9 +6324,12 @@ public class SocietyLayoutController : MonoBehaviour
             col.a = 1f;
         }
 
+        string cleanId = string.IsNullOrWhiteSpace(src.id) ? Guid.NewGuid().ToString("N") : src.id.Trim();
+        bool isPreset = src.isPresetBuilding || cleanId.StartsWith("preset-", StringComparison.OrdinalIgnoreCase);
+
         return new SocietyBuildingData
         {
-            id = string.IsNullOrWhiteSpace(src.id) ? Guid.NewGuid().ToString("N") : src.id.Trim(),
+            id = cleanId,
             label = string.IsNullOrWhiteSpace(src.label) ? kind : src.label.Trim(),
             kind = kind,
             offsetXZ = new Vector2(ox, oz),
@@ -6194,7 +6338,8 @@ public class SocietyLayoutController : MonoBehaviour
             floors = floors,
             floorHeight = fh,
             rotationY = rot,
-            color = col
+            color = col,
+            isPresetBuilding = isPreset
         };
     }
 
@@ -6211,7 +6356,8 @@ public class SocietyLayoutController : MonoBehaviour
             floors = src.floors,
             floorHeight = src.floorHeight,
             rotationY = src.rotationY,
-            color = src.color
+            color = src.color,
+            isPresetBuilding = src.isPresetBuilding
         };
     }
 
@@ -6661,8 +6807,16 @@ public class EditorUIManager : MonoBehaviour
     string lastAuditKey = "";
     bool sunlightAuditDirty = true;
 
+    // Minimal temporary Phase 4 Location & 250m Map Dev HUD (no uGUI redesign)
+    public bool showGeoDevHud = true;
+    bool geoHudCollapsed;
+    string geoQueryInput = "";
+    float geoSelectedRadius = 250f;
+    OsmBuildingHandle selectedGeoBuilding;
+
     public Rect SunDevHudRect => IsSunDevHudVisible() ? GetSunDevHudRect() : Rect.zero;
     public Rect TowerDevHudRect => IsTowerDevHudVisible() ? GetTowerDevHudRect() : Rect.zero;
+    public Rect GeoDevHudRect => IsGeoDevHudVisible() ? GetGeoDevHudRect() : Rect.zero;
 
     void Awake()
     {
@@ -6679,10 +6833,17 @@ public class EditorUIManager : MonoBehaviour
         {
             app.OnCameraModeChanged += OnCameraModeChanged;
             app.OnArchitectureRebuilt += MarkSunlightAuditDirty;
+            app.OnSurroundingBuildingSelected += HandleSurroundingBuildingSelected;
             var ts = app.GetTowerStacker();
             if (ts != null) ts.OnTowerChanged += OnTowerOrSocietyChanged;
             var soc = app.GetSocietyController();
             if (soc != null) soc.OnSocietyChanged += MarkSunlightAuditDirty;
+            var geo = app.GetGeoContextController();
+            if (geo != null)
+            {
+                geo.OnContextLoaded += HandleGeoContextLoaded;
+                geo.OnOverridesChanged += MarkSunlightAuditDirty;
+            }
             OnCameraModeChanged(app.CurrentCameraMode);
         }
     }
@@ -7806,13 +7967,31 @@ public class EditorUIManager : MonoBehaviour
         {
             app.OnCameraModeChanged -= OnCameraModeChanged;
             app.OnArchitectureRebuilt -= MarkSunlightAuditDirty;
+            app.OnSurroundingBuildingSelected -= HandleSurroundingBuildingSelected;
             var ts = app.GetTowerStacker();
             if (ts != null) ts.OnTowerChanged -= OnTowerOrSocietyChanged;
             var soc = app.GetSocietyController();
             if (soc != null) soc.OnSocietyChanged -= MarkSunlightAuditDirty;
+            var geo = app.GetGeoContextController();
+            if (geo != null)
+            {
+                geo.OnContextLoaded -= HandleGeoContextLoaded;
+                geo.OnOverridesChanged -= MarkSunlightAuditDirty;
+            }
         }
         CloseCatalogTray();
         if (previewStageRoot != null) Destroy(previewStageRoot);
+    }
+
+    void HandleSurroundingBuildingSelected(OsmBuildingHandle handle)
+    {
+        selectedGeoBuilding = handle;
+    }
+
+    void HandleGeoContextLoaded(GeoContextSummary summary)
+    {
+        if (summary == null) selectedGeoBuilding = null;
+        sunlightAuditDirty = true;
     }
 
     void OnTowerOrSocietyChanged(int totalFloors, int activeFloorIndex)
@@ -8221,15 +8400,41 @@ public class EditorUIManager : MonoBehaviour
         return new Rect(Screen.width - w - 12f, bottomY - h, w, h);
     }
 
+    bool IsGeoDevHudVisible()
+    {
+        if (!showGeoDevHud || app == null || app.planEditing) return false;
+        if (app.IsWalkthroughActive)
+        {
+            var wt = app.GetWalkthroughController();
+            if (wt != null && wt.IsCursorLocked) return false;
+        }
+        return app.GetGeoContextController() != null;
+    }
+
+    Rect GetGeoDevHudRect()
+    {
+        float bottomY = IsTowerDevHudVisible()
+            ? (GetTowerDevHudRect().y - 8f)
+            : (IsSunDevHudVisible() ? (GetSunDevHudRect().y - 8f) : (Screen.height - 44f));
+        if (geoHudCollapsed)
+            return new Rect(Screen.width - 116f, bottomY - 24f, 104f, 24f);
+        const float w = 470f;
+        bool hasSelection = selectedGeoBuilding != null && selectedGeoBuilding.gameObject.activeSelf;
+        float h = hasSelection ? 176f : 138f;
+        return new Rect(Screen.width - w - 12f, bottomY - h, w, h);
+    }
+
     public bool IsPointerOverSunDevHud(Vector2 inputMousePosition)
     {
         bool sunVis = IsSunDevHudVisible();
         bool towerVis = IsTowerDevHudVisible();
-        if (!sunVis && !towerVis) return false;
+        bool geoVis = IsGeoDevHudVisible();
+        if (!sunVis && !towerVis && !geoVis) return false;
         if (GUIUtility.hotControl != 0) return true;
         Vector2 guiPos = new Vector2(inputMousePosition.x, Screen.height - inputMousePosition.y);
         if (sunVis && GetSunDevHudRect().Contains(guiPos)) return true;
         if (towerVis && GetTowerDevHudRect().Contains(guiPos)) return true;
+        if (geoVis && GetGeoDevHudRect().Contains(guiPos)) return true;
         return false;
     }
 
@@ -8260,7 +8465,8 @@ public class EditorUIManager : MonoBehaviour
     {
         bool sunVis = IsSunDevHudVisible();
         bool towerVis = IsTowerDevHudVisible();
-        if (!sunVis && !towerVis) return;
+        bool geoVis = IsGeoDevHudVisible();
+        if (!sunVis && !towerVis && !geoVis) return;
 
         var sun = app.GetComponent<SunlightController>();
         if (sunVis && sun != null)
@@ -8270,6 +8476,10 @@ public class EditorUIManager : MonoBehaviour
         if (towerVis)
         {
             DrawTowerSocietyDevHud(sun);
+        }
+        if (geoVis)
+        {
+            DrawGeoDevHud();
         }
     }
 
@@ -8393,6 +8603,131 @@ public class EditorUIManager : MonoBehaviour
         GUILayout.Label(cachedSunlightSummary);
 
         GUILayout.EndArea();
+    }
+
+    void DrawGeoDevHud()
+    {
+        var geo = app.GetGeoContextController();
+        if (geo == null) return;
+
+        Rect area = GetGeoDevHudRect();
+        if (geoHudCollapsed)
+        {
+            if (GUI.Button(area, "+ 250m Map"))
+            {
+                geoHudCollapsed = false;
+            }
+            return;
+        }
+
+        GUILayout.BeginArea(area, GUI.skin.box);
+
+        GUILayout.BeginHorizontal();
+        GUILayout.Label(geo.IsGeoActive
+            ? string.Format("Location & {0:F0}m Map | {1}", geo.CurrentRadiusMeters, geo.CurrentLabel)
+            : "Location & 250m Map");
+        if (GUILayout.Button("-", GUILayout.Width(22f))) geoHudCollapsed = true;
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        geoQueryInput = GUILayout.TextField(geoQueryInput ?? "");
+        if (GUILayout.Button("Load", GUILayout.Width(52f)))
+        {
+            geo.LoadLocationFromInput(geoQueryInput, geoSelectedRadius);
+            app.CommitProjectState();
+        }
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        if (GUILayout.Button("Pune Sample"))
+        {
+            geo.LoadOfflineSample("PuneBaner");
+            app.CommitProjectState();
+        }
+        if (GUILayout.Button("Bengaluru Sample"))
+        {
+            geo.LoadOfflineSample("BengaluruWhitefield");
+            app.CommitProjectState();
+        }
+        if (GUILayout.Button("Clear", GUILayout.Width(54f)))
+        {
+            geo.ClearGeoContext();
+            app.CommitProjectState();
+        }
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        DrawRadiusPresetButton(geo, 100f);
+        DrawRadiusPresetButton(geo, 200f);
+        DrawRadiusPresetButton(geo, 250f);
+        DrawRadiusPresetButton(geo, 300f);
+        GUILayout.Space(6f);
+        DrawMapStyleButton(geo, MapTileGroundBuilder.StyleCleanMap);
+        DrawMapStyleButton(geo, MapTileGroundBuilder.StyleSatellite);
+        DrawMapStyleButton(geo, MapTileGroundBuilder.StyleClayOnly);
+        GUILayout.EndHorizontal();
+
+        GUILayout.Label(geo.LastStatus);
+
+        if (selectedGeoBuilding != null && selectedGeoBuilding.gameObject.activeSelf)
+        {
+            GUILayout.BeginHorizontal();
+            string tag = selectedGeoBuilding.isOverridden
+                ? " [Edited]"
+                : (selectedGeoBuilding.isHeightEstimated ? " [Est]" : "");
+            GUILayout.Label(selectedGeoBuilding.displayName + tag);
+            if (GUILayout.Button("-1F", GUILayout.Width(34f)))
+            {
+                geo.SetBuildingFloorsOverride(selectedGeoBuilding.osmId, selectedGeoBuilding.floors - 1);
+                app.CommitProjectState();
+            }
+            if (GUILayout.Button("+1F", GUILayout.Width(34f)))
+            {
+                geo.SetBuildingFloorsOverride(selectedGeoBuilding.osmId, selectedGeoBuilding.floors + 1);
+                app.CommitProjectState();
+            }
+            if (GUILayout.Button("+5F", GUILayout.Width(36f)))
+            {
+                geo.SetBuildingFloorsOverride(selectedGeoBuilding.osmId, selectedGeoBuilding.floors + 5);
+                app.CommitProjectState();
+            }
+            if (GUILayout.Button("Hide Building", GUILayout.Width(90f)))
+            {
+                geo.SetBuildingHidden(selectedGeoBuilding.osmId, true);
+                selectedGeoBuilding = null;
+                app.CommitProjectState();
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        GUILayout.EndArea();
+    }
+
+    void DrawRadiusPresetButton(GeoContextController geo, float radius)
+    {
+        string text = Mathf.Approximately(geoSelectedRadius, radius)
+            ? $"[{radius:F0}m]"
+            : $"{radius:F0}m";
+        if (GUILayout.Button(text, GUILayout.Width(48f)))
+        {
+            geoSelectedRadius = radius;
+            if (geo.IsGeoActive && !GeoContextController.IsOfflineSampleName(geo.CurrentLabel))
+            {
+                geo.LoadLocation(geo.CurrentLat, geo.CurrentLon, geoSelectedRadius, geo.CurrentLabel, false);
+                app.CommitProjectState();
+            }
+        }
+    }
+
+    void DrawMapStyleButton(GeoContextController geo, string style)
+    {
+        bool active = string.Equals(geo.CurrentMapStyle, style, StringComparison.OrdinalIgnoreCase);
+        string text = active ? $"[{style}]" : style;
+        if (GUILayout.Button(text))
+        {
+            geo.SetMapGroundStyle(style);
+            app.CommitProjectState();
+        }
     }
 }
 
@@ -12206,6 +12541,4565 @@ public static class Phase3VerifyTools
     {
         var rp = QualitySettings.renderPipeline ?? GraphicsSettings.currentRenderPipeline;
         return rp as UniversalRenderPipelineAsset;
+    }
+}
+
+```
+
+---
+
+## 16. Assets/Scripts/GeoMath.cs
+```csharp
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using UnityEngine;
+
+/// <summary>
+/// Pure static geospatial math, coordinate projection, Slippy-Map tile math,
+/// location input parsing, and 2D polygon geometry helpers.
+/// Coordinate convention: Unity +X = True East, +Z = True North (Vector2.x = X, Vector2.y = Z).
+/// </summary>
+public static class GeoMath
+{
+    public const double EarthRadiusMeters = 6378137.0;
+
+    private const double DegToRad = Math.PI / 180.0;
+    private const double RadToDeg = 180.0 / Math.PI;
+    private const double MaxMercatorLat = 85.05112878;
+
+    private static readonly Regex Bang3d4dRegex = new Regex(
+        @"!3d([+-]?\d+(?:\.\d+)?)!4d([+-]?\d+(?:\.\d+)?)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex AtLatLonRegex = new Regex(
+        @"@([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex QueryLatLonRegex = new Regex(
+        @"(?:[?&](?:q|ll|query|center)=)([+-]?\d+(?:\.\d+)?)(?:\s*,\s*|\s+|\+)([+-]?\d+(?:\.\d+)?)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex PlainCoordsRegex = new Regex(
+        @"^\s*([+-]?\d+(?:\.\d+)?)(?:\s*,\s*|\s+)([+-]?\d+(?:\.\d+)?)\s*$",
+        RegexOptions.Compiled);
+
+    /// <summary>
+    /// Projects WGS84 (lat, lon) to local tangent-plane meters relative to (originLat, originLon).
+    /// East = +X (Vector2.x), North = +Z (Vector2.y).
+    /// </summary>
+    public static Vector2 LatLonToLocalXZ(double lat, double lon, double originLat, double originLon)
+    {
+        double dLat = (lat - originLat) * DegToRad;
+        double dLon = (lon - originLon) * DegToRad;
+        double cosOriginLat = Math.Cos(originLat * DegToRad);
+
+        float x = (float)(dLon * cosOriginLat * EarthRadiusMeters);
+        float z = (float)(dLat * EarthRadiusMeters);
+        return new Vector2(x, z);
+    }
+
+    /// <summary>
+    /// Inverse of LatLonToLocalXZ. Converts local meters (X=East, Z=North) back to WGS84 (lat, lon).
+    /// </summary>
+    public static (double lat, double lon) LocalXZToLatLon(Vector2 localXZ, double originLat, double originLon)
+    {
+        double dLat = (localXZ.y / EarthRadiusMeters) * RadToDeg;
+        double cosOriginLat = Math.Cos(originLat * DegToRad);
+        double dLon = Math.Abs(cosOriginLat) > 1e-12
+            ? (localXZ.x / (EarthRadiusMeters * cosOriginLat)) * RadToDeg
+            : 0.0;
+
+        return (originLat + dLat, originLon + dLon);
+    }
+
+    /// <summary>
+    /// Parses plain coordinates ("18.5590, 73.7868" or "18.5590 73.7868") and Google Maps URLs
+    /// (!3dlat!4dlon, @lat,lon, ?q=lat,lon, ll=lat,lon).
+    /// Validates lat in [-89, 89], lon in [-180, 180], finite.
+    /// </summary>
+    public static bool TryParseLocationInput(string input, out double lat, out double lon)
+    {
+        lat = 0.0;
+        lon = 0.0;
+
+        if (string.IsNullOrWhiteSpace(input))
+            return false;
+
+        string trimmed = input.Trim();
+        string normalized = trimmed;
+        if (normalized.IndexOf('%') >= 0)
+        {
+            try
+            {
+                normalized = Uri.UnescapeDataString(normalized);
+            }
+            catch (UriFormatException)
+            {
+                // Keep original string if malformed percent-encoding.
+            }
+        }
+
+        // Prefer exact pin coordinates (!3d...!4d...) over viewport center (@lat,lon) when both appear in a Google Maps URL.
+        if (TryExtractMatch(Bang3d4dRegex, normalized, out lat, out lon))
+            return true;
+
+        if (TryExtractMatch(AtLatLonRegex, normalized, out lat, out lon))
+            return true;
+
+        if (TryExtractMatch(QueryLatLonRegex, normalized, out lat, out lon))
+            return true;
+
+        if (TryExtractMatch(PlainCoordsRegex, normalized, out lat, out lon))
+            return true;
+
+        return false;
+    }
+
+    /// <summary>
+    /// Converts WGS84 (lat, lon) to Web Mercator Slippy-Map tile coordinates (tileX, tileY) at the given zoom level.
+    /// </summary>
+    public static (int tileX, int tileY) LatLonToTileXY(double lat, double lon, int zoom)
+    {
+        int clampedZoom = Math.Max(0, Math.Min(22, zoom));
+        double n = Math.Pow(2.0, clampedZoom);
+        int maxTile = Math.Max(0, (int)n - 1);
+
+        double clampedLat = Math.Max(-MaxMercatorLat, Math.Min(MaxMercatorLat, lat));
+        double latRad = clampedLat * DegToRad;
+
+        int tileX = (int)Math.Floor((lon + 180.0) / 360.0 * n);
+        int tileY = (int)Math.Floor((1.0 - Math.Log(Math.Tan(latRad) + 1.0 / Math.Cos(latRad)) / Math.PI) / 2.0 * n);
+
+        tileX = Math.Max(0, Math.Min(maxTile, tileX));
+        tileY = Math.Max(0, Math.Min(maxTile, tileY));
+        return (tileX, tileY);
+    }
+
+    /// <summary>
+    /// Returns the geographic bounds (northLat, southLat, westLon, eastLon) of a Slippy-Map tile.
+    /// </summary>
+    public static (double northLat, double southLat, double westLon, double eastLon) TileXYToBounds(int tileX, int tileY, int zoom)
+    {
+        int clampedZoom = Math.Max(0, Math.Min(22, zoom));
+        double n = Math.Pow(2.0, clampedZoom);
+
+        double westLon = tileX / n * 360.0 - 180.0;
+        double eastLon = (tileX + 1) / n * 360.0 - 180.0;
+        double northLat = TileYToLat(tileY, n);
+        double southLat = TileYToLat(tileY + 1, n);
+
+        return (northLat, southLat, westLon, eastLon);
+    }
+
+    /// <summary>
+    /// Returns the Unity local XZ Rect(xMin, zMin, width, height) of a Slippy-Map tile,
+    /// aligned to the exact meter with LatLonToLocalXZ.
+    /// </summary>
+    public static Rect TileBoundsToLocalRect(int tileX, int tileY, int zoom, double originLat, double originLon)
+    {
+        var (northLat, southLat, westLon, eastLon) = TileXYToBounds(tileX, tileY, zoom);
+        Vector2 sw = LatLonToLocalXZ(southLat, westLon, originLat, originLon);
+        Vector2 ne = LatLonToLocalXZ(northLat, eastLon, originLat, originLon);
+
+        float xMin = Mathf.Min(sw.x, ne.x);
+        float zMin = Mathf.Min(sw.y, ne.y);
+        float width = Mathf.Abs(ne.x - sw.x);
+        float height = Mathf.Abs(ne.y - sw.y);
+        return new Rect(xMin, zMin, width, height);
+    }
+
+    /// <summary>
+    /// Signed 2D area via shoelace formula. Positive for CCW polygons in the XZ plane.
+    /// </summary>
+    public static float SignedArea2D(IReadOnlyList<Vector2> poly)
+    {
+        if (poly == null || poly.Count < 3)
+            return 0f;
+
+        double sum = 0.0;
+        int count = poly.Count;
+        for (int i = 0; i < count; i++)
+        {
+            Vector2 a = poly[i];
+            Vector2 b = poly[(i + 1) % count];
+            sum += (double)a.x * b.y - (double)b.x * a.y;
+        }
+
+        return (float)(0.5 * sum);
+    }
+
+    /// <summary>
+    /// Unsigned area of a 2D polygon in square meters.
+    /// </summary>
+    public static float PolygonArea(IReadOnlyList<Vector2> poly)
+    {
+        return Mathf.Abs(SignedArea2D(poly));
+    }
+
+    /// <summary>
+    /// Area-weighted centroid of a 2D polygon (falls back to vertex average if degenerate).
+    /// </summary>
+    public static Vector2 PolygonCentroid(IReadOnlyList<Vector2> poly)
+    {
+        if (poly == null || poly.Count == 0)
+            return Vector2.zero;
+
+        int count = poly.Count;
+        if (count < 3)
+        {
+            Vector2 sum = Vector2.zero;
+            for (int i = 0; i < count; i++)
+                sum += poly[i];
+            return sum / count;
+        }
+
+        double signedArea2 = 0.0;
+        double cx = 0.0;
+        double cy = 0.0;
+        for (int i = 0; i < count; i++)
+        {
+            Vector2 a = poly[i];
+            Vector2 b = poly[(i + 1) % count];
+            double cross = (double)a.x * b.y - (double)b.x * a.y;
+            signedArea2 += cross;
+            cx += ((double)a.x + b.x) * cross;
+            cy += ((double)a.y + b.y) * cross;
+        }
+
+        if (Math.Abs(signedArea2) < 1e-8)
+        {
+            Vector2 avg = Vector2.zero;
+            for (int i = 0; i < count; i++)
+                avg += poly[i];
+            return avg / count;
+        }
+
+        double inv = 1.0 / (3.0 * signedArea2);
+        return new Vector2((float)(cx * inv), (float)(cy * inv));
+    }
+
+    /// <summary>
+    /// Ray-casting point-in-polygon test in 2D.
+    /// </summary>
+    public static bool PointInPolygon(Vector2 pt, IReadOnlyList<Vector2> poly)
+    {
+        if (poly == null || poly.Count < 3)
+            return false;
+
+        bool inside = false;
+        int count = poly.Count;
+        for (int i = 0, j = count - 1; i < count; j = i++)
+        {
+            Vector2 a = poly[i];
+            Vector2 b = poly[j];
+            bool straddlesY = (a.y > pt.y) != (b.y > pt.y);
+            if (straddlesY)
+            {
+                float xIntersect = (b.x - a.x) * (pt.y - a.y) / (b.y - a.y) + a.x;
+                if (pt.x < xIntersect)
+                    inside = !inside;
+            }
+        }
+
+        return inside;
+    }
+
+    /// <summary>
+    /// Exact 2D polygon vs axis-aligned Rect overlap test:
+    /// AABB quick reject, vertex-in-rect, rect-corner-in-polygon, and edge-edge intersection.
+    /// </summary>
+    public static bool PolygonOverlapsRect(IReadOnlyList<Vector2> poly, Rect plotRect)
+    {
+        if (poly == null || poly.Count < 3)
+            return false;
+
+        int count = poly.Count;
+        float minX = float.PositiveInfinity;
+        float maxX = float.NegativeInfinity;
+        float minY = float.PositiveInfinity;
+        float maxY = float.NegativeInfinity;
+
+        for (int i = 0; i < count; i++)
+        {
+            Vector2 p = poly[i];
+            if (p.x < minX) minX = p.x;
+            if (p.x > maxX) maxX = p.x;
+            if (p.y < minY) minY = p.y;
+            if (p.y > maxY) maxY = p.y;
+        }
+
+        // 1. AABB quick reject
+        if (maxX < plotRect.xMin || minX > plotRect.xMax ||
+            maxY < plotRect.yMin || minY > plotRect.yMax)
+        {
+            return false;
+        }
+
+        // 2. Any polygon vertex inside or on boundary of rect
+        for (int i = 0; i < count; i++)
+        {
+            Vector2 p = poly[i];
+            if (p.x >= plotRect.xMin && p.x <= plotRect.xMax &&
+                p.y >= plotRect.yMin && p.y <= plotRect.yMax)
+            {
+                return true;
+            }
+        }
+
+        // 3. Any rect corner inside polygon
+        Vector2 c0 = new Vector2(plotRect.xMin, plotRect.yMin);
+        Vector2 c1 = new Vector2(plotRect.xMax, plotRect.yMin);
+        Vector2 c2 = new Vector2(plotRect.xMax, plotRect.yMax);
+        Vector2 c3 = new Vector2(plotRect.xMin, plotRect.yMax);
+
+        if (PointInPolygon(c0, poly) || PointInPolygon(c1, poly) ||
+            PointInPolygon(c2, poly) || PointInPolygon(c3, poly))
+        {
+            return true;
+        }
+
+        // 4. Any polygon edge intersects any rect edge
+        for (int i = 0; i < count; i++)
+        {
+            Vector2 a = poly[i];
+            Vector2 b = poly[(i + 1) % count];
+            if (SegmentsIntersect(a, b, c0, c1) ||
+                SegmentsIntersect(a, b, c1, c2) ||
+                SegmentsIntersect(a, b, c2, c3) ||
+                SegmentsIntersect(a, b, c3, c0))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Estimates UTC timezone offset in hours. Snaps India bounds (lat 6..37, lon 68..98) to IST (+5.5h),
+    /// otherwise rounds longitude/15 to the nearest 0.5h.
+    /// </summary>
+    public static float EstimateTimezoneOffsetHours(double lat, double lon)
+    {
+        if (lat >= 6.0 && lat <= 37.0 && lon >= 68.0 && lon <= 98.0)
+            return 5.5f;
+
+        return Mathf.Round((float)(lon / 15.0) * 2f) / 2f;
+    }
+
+    private static bool TryExtractMatch(Regex regex, string input, out double lat, out double lon)
+    {
+        lat = 0.0;
+        lon = 0.0;
+
+        Match match = regex.Match(input);
+        if (!match.Success)
+            return false;
+
+        if (!double.TryParse(match.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedLat) ||
+            !double.TryParse(match.Groups[2].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedLon))
+        {
+            return false;
+        }
+
+        if (!IsValidLatLon(parsedLat, parsedLon))
+            return false;
+
+        lat = parsedLat;
+        lon = parsedLon;
+        return true;
+    }
+
+    private static bool IsValidLatLon(double lat, double lon)
+    {
+        return !double.IsNaN(lat) && !double.IsInfinity(lat) &&
+               !double.IsNaN(lon) && !double.IsInfinity(lon) &&
+               lat >= -89.0 && lat <= 89.0 &&
+               lon >= -180.0 && lon <= 180.0;
+    }
+
+    private static double TileYToLat(int tileY, double n)
+    {
+        double mercator = Math.PI * (1.0 - 2.0 * tileY / n);
+        return Math.Atan(Math.Sinh(mercator)) * RadToDeg;
+    }
+
+    private static bool SegmentsIntersect(Vector2 p1, Vector2 p2, Vector2 p3, Vector2 p4)
+    {
+        float d1 = Cross2D(p4 - p3, p1 - p3);
+        float d2 = Cross2D(p4 - p3, p2 - p3);
+        float d3 = Cross2D(p2 - p1, p3 - p1);
+        float d4 = Cross2D(p2 - p1, p4 - p1);
+
+        if (((d1 > 0f && d2 < 0f) || (d1 < 0f && d2 > 0f)) &&
+            ((d3 > 0f && d4 < 0f) || (d3 < 0f && d4 > 0f)))
+        {
+            return true;
+        }
+
+        const float eps = 1e-6f;
+        if (Mathf.Abs(d1) <= eps && OnSegment(p3, p4, p1)) return true;
+        if (Mathf.Abs(d2) <= eps && OnSegment(p3, p4, p2)) return true;
+        if (Mathf.Abs(d3) <= eps && OnSegment(p1, p2, p3)) return true;
+        if (Mathf.Abs(d4) <= eps && OnSegment(p1, p2, p4)) return true;
+
+        return false;
+    }
+
+    private static float Cross2D(Vector2 a, Vector2 b)
+    {
+        return a.x * b.y - a.y * b.x;
+    }
+
+    private static bool OnSegment(Vector2 a, Vector2 b, Vector2 p)
+    {
+        return p.x >= Mathf.Min(a.x, b.x) - 1e-6f && p.x <= Mathf.Max(a.x, b.x) + 1e-6f &&
+               p.y >= Mathf.Min(a.y, b.y) - 1e-6f && p.y <= Mathf.Max(a.y, b.y) + 1e-6f;
+    }
+}
+
+```
+
+---
+
+## 17. Assets/Scripts/PolygonExtruder.cs
+```csharp
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+/// <summary>
+/// Pure static 2D polygon cleaning, ear-clipping triangulation, and procedural 3D mesh builders
+/// for extruded buildings, flat parks/water areas, and road ribbons.
+/// </summary>
+public static class PolygonExtruder
+{
+    private const float CollinearSinThreshold = 1e-3f;
+    private const float MaxRoadMiterScale = 2.5f;
+
+    /// <summary>
+    /// Cleans a raw 2D XZ polygon: removes non-finite points, duplicate closing vertex,
+    /// near-zero segments, and collinear vertices, then normalizes winding to CCW (SignedArea2D > 0).
+    /// </summary>
+    public static List<Vector2> CleanPolygon(IReadOnlyList<Vector2> rawPoints, float minSegmentLength = 0.15f)
+    {
+        var result = new List<Vector2>();
+        if (rawPoints == null || rawPoints.Count < 3)
+            return result;
+
+        float minSegSq = Mathf.Max(1e-6f, minSegmentLength * minSegmentLength);
+
+        // 1. Copy finite points, skipping consecutive near-duplicates
+        for (int i = 0; i < rawPoints.Count; i++)
+        {
+            Vector2 p = rawPoints[i];
+            if (!IsFinite(p))
+                continue;
+
+            if (result.Count == 0 || (p - result[result.Count - 1]).sqrMagnitude >= minSegSq)
+                result.Add(p);
+        }
+
+        // 2. Remove duplicate closing vertex (wrap-around)
+        while (result.Count > 1 && (result[result.Count - 1] - result[0]).sqrMagnitude < minSegSq)
+            result.RemoveAt(result.Count - 1);
+
+        if (result.Count < 3)
+        {
+            result.Clear();
+            return result;
+        }
+
+        // 3. Iteratively remove collinear or spike vertices and any newly formed short segments
+        bool changed = true;
+        int guard = 0;
+        while (changed && result.Count >= 3 && guard < 16)
+        {
+            changed = false;
+            guard++;
+
+            for (int i = result.Count - 1; i >= 0 && result.Count >= 3; i--)
+            {
+                int count = result.Count;
+                Vector2 prev = result[(i - 1 + count) % count];
+                Vector2 curr = result[i];
+                Vector2 next = result[(i + 1) % count];
+
+                Vector2 e1 = curr - prev;
+                Vector2 e2 = next - curr;
+                float len1Sq = e1.sqrMagnitude;
+                float len2Sq = e2.sqrMagnitude;
+
+                if (len1Sq < minSegSq || len2Sq < minSegSq)
+                {
+                    result.RemoveAt(i);
+                    changed = true;
+                    continue;
+                }
+
+                float cross = Mathf.Abs(Cross2D(e1, e2));
+                float denom = Mathf.Sqrt(len1Sq * len2Sq);
+                if (denom <= 1e-8f || cross <= CollinearSinThreshold * denom)
+                {
+                    result.RemoveAt(i);
+                    changed = true;
+                }
+            }
+        }
+
+        if (result.Count < 3)
+        {
+            result.Clear();
+            return result;
+        }
+
+        // 4. Ensure CCW winding (SignedArea2D > 0)
+        float area = GeoMath.SignedArea2D(result);
+        if (Mathf.Abs(area) < 1e-5f)
+        {
+            result.Clear();
+            return result;
+        }
+
+        if (area < 0f)
+            result.Reverse();
+
+        return result;
+    }
+
+    /// <summary>
+    /// 2D Ear-Clipping triangulator for simple polygons (including concave L/U/T shapes).
+    /// Returns 3 * (N - 2) triangle indices in CCW 2D order, with safe fallback for degenerate inputs.
+    /// </summary>
+    public static int[] Triangulate(IReadOnlyList<Vector2> ccwPoints)
+    {
+        if (ccwPoints == null || ccwPoints.Count < 3)
+            return Array.Empty<int>();
+
+        int n = ccwPoints.Count;
+        if (n == 3)
+            return new[] { 0, 1, 2 };
+
+        var indices = new List<int>(n);
+        bool isCcw = GeoMath.SignedArea2D(ccwPoints) >= 0f;
+        if (isCcw)
+        {
+            for (int i = 0; i < n; i++)
+                indices.Add(i);
+        }
+        else
+        {
+            for (int i = n - 1; i >= 0; i--)
+                indices.Add(i);
+        }
+
+        var triangles = new List<int>((n - 2) * 3);
+        int maxIterations = n * n + n;
+        int iterations = 0;
+
+        while (indices.Count > 3 && iterations < maxIterations)
+        {
+            iterations++;
+            bool earFound = false;
+            int count = indices.Count;
+
+            for (int i = 0; i < count; i++)
+            {
+                int prevIdx = indices[(i - 1 + count) % count];
+                int currIdx = indices[i];
+                int nextIdx = indices[(i + 1) % count];
+
+                Vector2 a = ccwPoints[prevIdx];
+                Vector2 b = ccwPoints[currIdx];
+                Vector2 c = ccwPoints[nextIdx];
+
+                if (!IsConvexCCW(a, b, c, 1e-6f))
+                    continue;
+
+                if (ContainsAnyOtherVertex(ccwPoints, indices, prevIdx, currIdx, nextIdx, a, b, c))
+                    continue;
+
+                triangles.Add(prevIdx);
+                triangles.Add(currIdx);
+                triangles.Add(nextIdx);
+                indices.RemoveAt(i);
+                earFound = true;
+                break;
+            }
+
+            if (earFound)
+                continue;
+
+            // Relaxed pass for nearly collinear or grazing vertices
+            int bestIndex = -1;
+            float bestScore = float.PositiveInfinity;
+            for (int i = 0; i < count; i++)
+            {
+                int prevIdx = indices[(i - 1 + count) % count];
+                int currIdx = indices[i];
+                int nextIdx = indices[(i + 1) % count];
+
+                Vector2 a = ccwPoints[prevIdx];
+                Vector2 b = ccwPoints[currIdx];
+                Vector2 c = ccwPoints[nextIdx];
+
+                float cross = Cross2D(b - a, c - a);
+                if (cross < -1e-4f)
+                    continue;
+
+                if (!ContainsAnyOtherVertex(ccwPoints, indices, prevIdx, currIdx, nextIdx, a, b, c))
+                {
+                    bestIndex = i;
+                    break;
+                }
+
+                float absCross = Mathf.Abs(cross);
+                if (absCross < bestScore)
+                {
+                    bestScore = absCross;
+                    bestIndex = i;
+                }
+            }
+
+            if (bestIndex >= 0)
+            {
+                int prevIdx = indices[(bestIndex - 1 + count) % count];
+                int currIdx = indices[bestIndex];
+                int nextIdx = indices[(bestIndex + 1) % count];
+                triangles.Add(prevIdx);
+                triangles.Add(currIdx);
+                triangles.Add(nextIdx);
+                indices.RemoveAt(bestIndex);
+            }
+            else
+            {
+                // Degenerate/self-intersecting fallback: fan remaining indices so output stays valid
+                for (int i = 1; i < indices.Count - 1; i++)
+                {
+                    triangles.Add(indices[0]);
+                    triangles.Add(indices[i]);
+                    triangles.Add(indices[i + 1]);
+                }
+                indices.Clear();
+                break;
+            }
+        }
+
+        if (indices.Count == 3)
+        {
+            triangles.Add(indices[0]);
+            triangles.Add(indices[1]);
+            triangles.Add(indices[2]);
+        }
+
+        return triangles.ToArray();
+    }
+
+    /// <summary>
+    /// Builds an extruded 3D prism mesh with a flat roof cap (upward normals, uv = xz * 0.1f)
+    /// and crisp split-normal side quads (outward normals, u = dist * 0.1f, v = y * 0.1f).
+    /// </summary>
+    public static Mesh BuildExtrudedPrism(IReadOnlyList<Vector2> footprintXZ, float height, float baseY = 0f)
+    {
+        List<Vector2> clean = CleanPolygon(footprintXZ);
+        if (clean.Count < 3)
+            return null;
+
+        int[] roofTris2D = Triangulate(clean);
+        if (roofTris2D.Length < 3)
+            return null;
+
+        float safeHeight = float.IsNaN(height) || float.IsInfinity(height) ? 3f : Mathf.Max(0.1f, height);
+        float safeBaseY = float.IsNaN(baseY) || float.IsInfinity(baseY) ? 0f : baseY;
+        float topY = safeBaseY + safeHeight;
+
+        int n = clean.Count;
+        int totalVerts = n + n * 4;
+        int totalIndices = roofTris2D.Length + n * 6;
+
+        var vertices = new Vector3[totalVerts];
+        var normals = new Vector3[totalVerts];
+        var uvs = new Vector2[totalVerts];
+        var triangles = new int[totalIndices];
+
+        // Roof cap vertices (indices 0..n-1)
+        for (int i = 0; i < n; i++)
+        {
+            Vector2 p = clean[i];
+            vertices[i] = new Vector3(p.x, topY, p.y);
+            normals[i] = Vector3.up;
+            uvs[i] = new Vector2(p.x * 0.1f, p.y * 0.1f);
+        }
+
+        // Flip 2D CCW triangles to Unity left-handed CW-from-above (+Y normal)
+        int triCursor = 0;
+        for (int i = 0; i < roofTris2D.Length; i += 3)
+        {
+            triangles[triCursor++] = roofTris2D[i];
+            triangles[triCursor++] = roofTris2D[i + 2];
+            triangles[triCursor++] = roofTris2D[i + 1];
+        }
+
+        // Split-normal side wall quads
+        int vertCursor = n;
+        float dist = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            Vector2 p0 = clean[i];
+            Vector2 p1 = clean[(i + 1) % n];
+            Vector2 edge = p1 - p0;
+            float segLen = edge.magnitude;
+
+            Vector3 outward = segLen > 1e-6f
+                ? new Vector3(edge.y / segLen, 0f, -edge.x / segLen)
+                : Vector3.forward;
+
+            float u0 = dist * 0.1f;
+            float u1 = (dist + segLen) * 0.1f;
+            float v0 = safeBaseY * 0.1f;
+            float v1 = topY * 0.1f;
+
+            int b0 = vertCursor;
+            int b1 = vertCursor + 1;
+            int t1 = vertCursor + 2;
+            int t0 = vertCursor + 3;
+
+            vertices[b0] = new Vector3(p0.x, safeBaseY, p0.y);
+            vertices[b1] = new Vector3(p1.x, safeBaseY, p1.y);
+            vertices[t1] = new Vector3(p1.x, topY, p1.y);
+            vertices[t0] = new Vector3(p0.x, topY, p0.y);
+
+            normals[b0] = outward;
+            normals[b1] = outward;
+            normals[t1] = outward;
+            normals[t0] = outward;
+
+            uvs[b0] = new Vector2(u0, v0);
+            uvs[b1] = new Vector2(u1, v0);
+            uvs[t1] = new Vector2(u1, v1);
+            uvs[t0] = new Vector2(u0, v1);
+
+            triangles[triCursor++] = b0;
+            triangles[triCursor++] = t0;
+            triangles[triCursor++] = t1;
+
+            triangles[triCursor++] = b0;
+            triangles[triCursor++] = t1;
+            triangles[triCursor++] = b1;
+
+            vertCursor += 4;
+            dist += segLen;
+        }
+
+        var mesh = new Mesh
+        {
+            name = "ExtrudedPrism",
+            indexFormat = totalVerts > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16
+        };
+        mesh.vertices = vertices;
+        mesh.normals = normals;
+        mesh.uv = uvs;
+        mesh.triangles = triangles;
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+
+    /// <summary>
+    /// Builds an upward-facing flat triangulated polygon mesh at y = yOffset (for parks, water, plazas).
+    /// </summary>
+    public static Mesh BuildFlatAreaMesh(IReadOnlyList<Vector2> polyXZ, float yOffset = 0.05f)
+    {
+        List<Vector2> clean = CleanPolygon(polyXZ);
+        if (clean.Count < 3)
+            return null;
+
+        int[] tris2D = Triangulate(clean);
+        if (tris2D.Length < 3)
+            return null;
+
+        float safeY = float.IsNaN(yOffset) || float.IsInfinity(yOffset) ? 0.05f : yOffset;
+        int n = clean.Count;
+
+        var vertices = new Vector3[n];
+        var normals = new Vector3[n];
+        var uvs = new Vector2[n];
+        var triangles = new int[tris2D.Length];
+
+        for (int i = 0; i < n; i++)
+        {
+            Vector2 p = clean[i];
+            vertices[i] = new Vector3(p.x, safeY, p.y);
+            normals[i] = Vector3.up;
+            uvs[i] = new Vector2(p.x * 0.1f, p.y * 0.1f);
+        }
+
+        for (int i = 0; i < tris2D.Length; i += 3)
+        {
+            triangles[i] = tris2D[i];
+            triangles[i + 1] = tris2D[i + 2];
+            triangles[i + 2] = tris2D[i + 1];
+        }
+
+        var mesh = new Mesh
+        {
+            name = "FlatAreaMesh",
+            indexFormat = n > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16
+        };
+        mesh.vertices = vertices;
+        mesh.normals = normals;
+        mesh.uv = uvs;
+        mesh.triangles = triangles;
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+
+    /// <summary>
+    /// Builds an upward-facing miter-clamped quad ribbon along an XZ polyline (for roads and walkways).
+    /// </summary>
+    public static Mesh BuildRoadRibbonMesh(IReadOnlyList<Vector2> polylineXZ, float width, float yOffset = 0.03f)
+    {
+        if (polylineXZ == null || polylineXZ.Count < 2 || width <= 0.01f ||
+            float.IsNaN(width) || float.IsInfinity(width))
+        {
+            return null;
+        }
+
+        var pts = new List<Vector2>(polylineXZ.Count);
+        for (int i = 0; i < polylineXZ.Count; i++)
+        {
+            Vector2 p = polylineXZ[i];
+            if (!IsFinite(p))
+                continue;
+
+            if (pts.Count == 0 || (p - pts[pts.Count - 1]).sqrMagnitude >= 0.0025f)
+                pts.Add(p);
+        }
+
+        if (pts.Count < 2)
+            return null;
+
+        float safeY = float.IsNaN(yOffset) || float.IsInfinity(yOffset) ? 0.03f : yOffset;
+        float halfWidth = width * 0.5f;
+        int n = pts.Count;
+
+        var vertices = new Vector3[n * 2];
+        var normals = new Vector3[n * 2];
+        var uvs = new Vector2[n * 2];
+        var triangles = new int[(n - 1) * 6];
+
+        float dist = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            if (i > 0)
+                dist += (pts[i] - pts[i - 1]).magnitude;
+
+            Vector2 offset;
+            if (i == 0)
+            {
+                Vector2 dir = (pts[1] - pts[0]).normalized;
+                offset = new Vector2(-dir.y, dir.x) * halfWidth;
+            }
+            else if (i == n - 1)
+            {
+                Vector2 dir = (pts[n - 1] - pts[n - 2]).normalized;
+                offset = new Vector2(-dir.y, dir.x) * halfWidth;
+            }
+            else
+            {
+                Vector2 dirIn = (pts[i] - pts[i - 1]).normalized;
+                Vector2 dirOut = (pts[i + 1] - pts[i]).normalized;
+                Vector2 leftIn = new Vector2(-dirIn.y, dirIn.x);
+                Vector2 leftOut = new Vector2(-dirOut.y, dirOut.x);
+
+                Vector2 miter = leftIn + leftOut;
+                if (miter.sqrMagnitude < 1e-4f)
+                {
+                    offset = leftOut * halfWidth;
+                }
+                else
+                {
+                    miter.Normalize();
+                    float denom = Vector2.Dot(miter, leftOut);
+                    float scale = denom > 0.1f ? Mathf.Min(1f / denom, MaxRoadMiterScale) : MaxRoadMiterScale;
+                    offset = miter * (halfWidth * scale);
+                }
+            }
+
+            Vector2 leftPt = pts[i] + offset;
+            Vector2 rightPt = pts[i] - offset;
+
+            int leftIdx = i * 2;
+            int rightIdx = leftIdx + 1;
+
+            vertices[leftIdx] = new Vector3(leftPt.x, safeY, leftPt.y);
+            vertices[rightIdx] = new Vector3(rightPt.x, safeY, rightPt.y);
+
+            normals[leftIdx] = Vector3.up;
+            normals[rightIdx] = Vector3.up;
+
+            uvs[leftIdx] = new Vector2(0f, dist * 0.1f);
+            uvs[rightIdx] = new Vector2(width * 0.1f, dist * 0.1f);
+        }
+
+        int triCursor = 0;
+        for (int i = 0; i < n - 1; i++)
+        {
+            int l0 = i * 2;
+            int r0 = l0 + 1;
+            int l1 = l0 + 2;
+            int r1 = l0 + 3;
+
+            triangles[triCursor++] = l0;
+            triangles[triCursor++] = l1;
+            triangles[triCursor++] = r1;
+
+            triangles[triCursor++] = l0;
+            triangles[triCursor++] = r1;
+            triangles[triCursor++] = r0;
+        }
+
+        var mesh = new Mesh
+        {
+            name = "RoadRibbonMesh",
+            indexFormat = vertices.Length > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16
+        };
+        mesh.vertices = vertices;
+        mesh.normals = normals;
+        mesh.uv = uvs;
+        mesh.triangles = triangles;
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+
+    private static bool IsFinite(Vector2 p)
+    {
+        return !float.IsNaN(p.x) && !float.IsInfinity(p.x) &&
+               !float.IsNaN(p.y) && !float.IsInfinity(p.y);
+    }
+
+    private static float Cross2D(Vector2 a, Vector2 b)
+    {
+        return a.x * b.y - a.y * b.x;
+    }
+
+    private static bool IsConvexCCW(Vector2 a, Vector2 b, Vector2 c, float epsilon)
+    {
+        return Cross2D(b - a, c - a) > epsilon;
+    }
+
+    private static bool ContainsAnyOtherVertex(
+        IReadOnlyList<Vector2> pts,
+        List<int> activeIndices,
+        int prevIdx,
+        int currIdx,
+        int nextIdx,
+        Vector2 a,
+        Vector2 b,
+        Vector2 c)
+    {
+        for (int j = 0; j < activeIndices.Count; j++)
+        {
+            int idx = activeIndices[j];
+            if (idx == prevIdx || idx == currIdx || idx == nextIdx)
+                continue;
+
+            Vector2 p = pts[idx];
+            // Ignore coincident duplicate vertices
+            if ((p - a).sqrMagnitude < 1e-8f ||
+                (p - b).sqrMagnitude < 1e-8f ||
+                (p - c).sqrMagnitude < 1e-8f)
+            {
+                continue;
+            }
+
+            if (PointInTriangleCCW(p, a, b, c))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool PointInTriangleCCW(Vector2 p, Vector2 a, Vector2 b, Vector2 c)
+    {
+        const float eps = -1e-5f;
+        float c1 = Cross2D(b - a, p - a);
+        float c2 = Cross2D(c - b, p - b);
+        float c3 = Cross2D(a - c, p - c);
+        return c1 >= eps && c2 >= eps && c3 >= eps;
+    }
+}
+
+```
+
+---
+
+## 18. Assets/Scripts/OsmDataClient.cs
+```csharp
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using Newtonsoft.Json.Linq;
+using UnityEngine;
+using UnityEngine.Networking;
+
+public class OsmBuilding
+{
+    public long osmId;
+    public string name;
+    public string buildingType;
+    public List<Vector2> footprintXZ = new List<Vector2>();
+    public float? taggedHeightMeters;
+    public int? taggedLevels;
+    public int estimatedFloors;
+    public float estimatedHeightMeters;
+    public bool isHeightEstimated;
+
+    public string DisplayName
+    {
+        get
+        {
+            string label = string.IsNullOrWhiteSpace(name)
+                ? $"OSM Building #{osmId}"
+                : name.Trim();
+            return $"{label} ({estimatedFloors}F)";
+        }
+    }
+}
+
+public class OsmArea
+{
+    public long osmId;
+    public string kind; // "Park" or "Water"
+    public string name;
+    public List<Vector2> polygonXZ = new List<Vector2>();
+}
+
+public class OsmRoad
+{
+    public long osmId;
+    public string highwayType;
+    public float widthMeters;
+    public List<Vector2> pointsXZ = new List<Vector2>();
+}
+
+public class OsmContextDataset
+{
+    public double originLat;
+    public double originLon;
+    public float radiusMeters;
+    public string sourceLabel;
+    public bool fromCache;
+    public List<OsmBuilding> buildings = new List<OsmBuilding>();
+    public List<OsmArea> areas = new List<OsmArea>();
+    public List<OsmRoad> roads = new List<OsmRoad>();
+}
+
+public class NominatimPlace
+{
+    public string displayName;
+    public double lat;
+    public double lon;
+}
+
+public static class OsmDataClient
+{
+    public const string UserAgent = "InteriorPrototypeUnity/1.0";
+    public const int RequestTimeoutSeconds = 25;
+    public const float DefaultFloorHeightMeters = 3.1f;
+
+    private static readonly string[] OverpassEndpoints =
+    {
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter"
+    };
+
+    private static readonly HashSet<string> ParkLeisureTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "park", "garden", "playground", "pitch"
+    };
+
+    private static readonly HashSet<string> ParkLanduseTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "grass", "recreation_ground", "meadow", "forest"
+    };
+
+    public static string GetCacheFilePath(double lat, double lon, float radiusMeters)
+    {
+        string dir = Path.Combine(Application.persistentDataPath, "GeoCache");
+        string fileName = string.Format(
+            CultureInfo.InvariantCulture,
+            "osm_{0:F4}_{1:F4}_{2}m.json",
+            lat,
+            lon,
+            Mathf.RoundToInt(radiusMeters));
+        return Path.Combine(dir, fileName);
+    }
+
+    public static string BuildOverpassQuery(double lat, double lon, float radiusMeters)
+    {
+        int r = Mathf.Clamp(Mathf.RoundToInt(radiusMeters), 50, 1000);
+        string latStr = lat.ToString("F6", CultureInfo.InvariantCulture);
+        string lonStr = lon.ToString("F6", CultureInfo.InvariantCulture);
+
+        return
+            "[out:json][timeout:25];\n" +
+            "(\n" +
+            $"  way[\"building\"](around:{r},{latStr},{lonStr});\n" +
+            $"  relation[\"building\"](around:{r},{latStr},{lonStr});\n" +
+            $"  way[\"leisure\"~\"park|garden|playground|pitch\"](around:{r},{latStr},{lonStr});\n" +
+            $"  way[\"landuse\"~\"grass|recreation_ground|meadow|forest\"](around:{r},{latStr},{lonStr});\n" +
+            $"  way[\"natural\"~\"water|wood\"](around:{r},{latStr},{lonStr});\n" +
+            $"  way[\"highway\"~\"primary|secondary|tertiary|residential|service|footway\"](around:{r},{latStr},{lonStr});\n" +
+            ");\n" +
+            "out body;\n" +
+            ">;\n" +
+            "out skel qt;";
+    }
+
+    public static IEnumerator FetchOsmContext(
+        double lat,
+        double lon,
+        float radiusMeters,
+        bool forceRefresh,
+        Action<OsmContextDataset> onSuccess,
+        Action<string> onError)
+    {
+        string cachePath = GetCacheFilePath(lat, lon, radiusMeters);
+
+        if (!forceRefresh && File.Exists(cachePath))
+        {
+            try
+            {
+                string cachedJson = File.ReadAllText(cachePath, Encoding.UTF8);
+                if (!string.IsNullOrWhiteSpace(cachedJson))
+                {
+                    OsmContextDataset cachedDataset = ParseOverpassJson(
+                        cachedJson, lat, lon, radiusMeters, "GeoCache", fromCache: true);
+                    if (cachedDataset != null)
+                    {
+                        onSuccess?.Invoke(cachedDataset);
+                        yield break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[OsmDataClient] Cache read failed ({cachePath}): {ex.Message}. Falling back to network.");
+            }
+        }
+
+        string query = BuildOverpassQuery(lat, lon, radiusMeters);
+        byte[] bodyBytes = Encoding.UTF8.GetBytes("data=" + UnityWebRequest.EscapeURL(query));
+        string lastError = "Overpass request failed.";
+
+        for (int i = 0; i < OverpassEndpoints.Length; i++)
+        {
+            string endpoint = OverpassEndpoints[i];
+            using (UnityWebRequest req = new UnityWebRequest(endpoint, UnityWebRequest.kHttpVerbPOST))
+            {
+                req.uploadHandler = new UploadHandlerRaw(bodyBytes);
+                req.downloadHandler = new DownloadHandlerBuffer();
+                req.timeout = RequestTimeoutSeconds;
+                req.SetRequestHeader("Content-Type", "application/x-www-form-urlencoded");
+                req.SetRequestHeader("User-Agent", UserAgent);
+                req.SetRequestHeader("Accept", "application/json");
+
+                yield return req.SendWebRequest();
+
+                if (req.result != UnityWebRequest.Result.Success)
+                {
+                    lastError = $"Overpass ({endpoint}) failed [{req.responseCode}]: {req.error}";
+                    continue;
+                }
+
+                string rawJson = req.downloadHandler != null ? req.downloadHandler.text : null;
+                if (string.IsNullOrWhiteSpace(rawJson))
+                {
+                    lastError = $"Overpass ({endpoint}) returned an empty response.";
+                    continue;
+                }
+
+                try
+                {
+                    OsmContextDataset dataset = ParseOverpassJson(
+                        rawJson, lat, lon, radiusMeters, "Overpass", fromCache: false);
+                    if (dataset != null)
+                    {
+                        TryWriteCache(cachePath, rawJson);
+                        onSuccess?.Invoke(dataset);
+                        yield break;
+                    }
+
+                    lastError = $"Overpass ({endpoint}) returned invalid JSON.";
+                }
+                catch (Exception ex)
+                {
+                    lastError = $"Overpass ({endpoint}) parse error: {ex.Message}";
+                }
+            }
+        }
+
+        onError?.Invoke(lastError);
+    }
+
+    public static IEnumerator SearchPlace(
+        string query,
+        Action<List<NominatimPlace>> onSuccess,
+        Action<string> onError)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            onError?.Invoke("Search query is empty.");
+            yield break;
+        }
+
+        string encoded = UnityWebRequest.EscapeURL(query.Trim());
+        string[] urls =
+        {
+            $"https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=in&q={encoded}",
+            $"https://nominatim.openstreetmap.org/search?format=json&limit=5&q={encoded}"
+        };
+
+        string lastError = "Nominatim search failed.";
+
+        for (int i = 0; i < urls.Length; i++)
+        {
+            using (UnityWebRequest req = UnityWebRequest.Get(urls[i]))
+            {
+                req.timeout = RequestTimeoutSeconds;
+                req.SetRequestHeader("User-Agent", UserAgent);
+                req.SetRequestHeader("Accept", "application/json");
+
+                yield return req.SendWebRequest();
+
+                if (req.result != UnityWebRequest.Result.Success)
+                {
+                    lastError = $"Nominatim request failed [{req.responseCode}]: {req.error}";
+                    if (i == urls.Length - 1)
+                    {
+                        onError?.Invoke(lastError);
+                        yield break;
+                    }
+                    continue;
+                }
+
+                try
+                {
+                    string raw = req.downloadHandler != null ? req.downloadHandler.text : "[]";
+                    List<NominatimPlace> places = ParseNominatimJson(raw);
+                    if (places.Count > 0 || i == urls.Length - 1)
+                    {
+                        onSuccess?.Invoke(places);
+                        yield break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lastError = $"Nominatim parse error: {ex.Message}";
+                    if (i == urls.Length - 1)
+                    {
+                        onError?.Invoke(lastError);
+                        yield break;
+                    }
+                }
+            }
+        }
+
+        onError?.Invoke(lastError);
+    }
+
+    public static OsmContextDataset LoadOfflineSample(string sampleName)
+    {
+        if (string.IsNullOrWhiteSpace(sampleName))
+            return null;
+
+        string key = sampleName.Trim();
+        string resourcePath;
+        double originLat;
+        double originLon;
+        float radiusMeters = 250f;
+        string sourceLabel;
+
+        if (key.Equals("PuneBaner", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("sample_pune_baner", StringComparison.OrdinalIgnoreCase))
+        {
+            resourcePath = "GeoSamples/sample_pune_baner";
+            originLat = 18.5590;
+            originLon = 73.7868;
+            sourceLabel = "Pune Baner (Offline Sample)";
+        }
+        else if (key.Equals("BengaluruWhitefield", StringComparison.OrdinalIgnoreCase) ||
+                 key.Equals("sample_bengaluru_whitefield", StringComparison.OrdinalIgnoreCase))
+        {
+            resourcePath = "GeoSamples/sample_bengaluru_whitefield";
+            originLat = 12.9698;
+            originLon = 77.7500;
+            sourceLabel = "Bengaluru Whitefield (Offline Sample)";
+        }
+        else
+        {
+            Debug.LogWarning($"[OsmDataClient] Unknown offline sample '{sampleName}'. Supported: PuneBaner, BengaluruWhitefield.");
+            return null;
+        }
+
+        TextAsset asset = Resources.Load<TextAsset>(resourcePath);
+        if (asset == null)
+        {
+            Debug.LogWarning($"[OsmDataClient] Offline sample resource not found at Resources/{resourcePath}.json");
+            return null;
+        }
+
+        return ParseOverpassJson(asset.text, originLat, originLon, radiusMeters, sourceLabel, fromCache: true);
+    }
+
+    public static OsmContextDataset ParseOverpassJson(
+        string rawJson,
+        double originLat,
+        double originLon,
+        float radiusMeters,
+        string sourceLabel,
+        bool fromCache)
+    {
+        var dataset = new OsmContextDataset
+        {
+            originLat = originLat,
+            originLon = originLon,
+            radiusMeters = radiusMeters,
+            sourceLabel = string.IsNullOrEmpty(sourceLabel) ? "OSM" : sourceLabel,
+            fromCache = fromCache
+        };
+
+        if (string.IsNullOrWhiteSpace(rawJson))
+            return dataset;
+
+        JObject root = JObject.Parse(rawJson);
+        JArray elements = root["elements"] as JArray;
+        if (elements == null || elements.Count == 0)
+            return dataset;
+
+        var nodes = new Dictionary<long, (double lat, double lon)>(elements.Count);
+        var wayNodeIds = new Dictionary<long, List<long>>();
+        var taggedWays = new List<JObject>();
+        var taggedRelations = new List<JObject>();
+
+        for (int i = 0; i < elements.Count; i++)
+        {
+            JObject el = elements[i] as JObject;
+            if (el == null)
+                continue;
+
+            string type = el.Value<string>("type");
+            if (string.Equals(type, "node", StringComparison.Ordinal))
+            {
+                JToken idTok = el["id"];
+                JToken latTok = el["lat"];
+                JToken lonTok = el["lon"];
+                if (idTok != null && latTok != null && lonTok != null)
+                {
+                    nodes[idTok.Value<long>()] = (latTok.Value<double>(), lonTok.Value<double>());
+                }
+            }
+            else if (string.Equals(type, "way", StringComparison.Ordinal))
+            {
+                JToken idTok = el["id"];
+                JArray nds = el["nodes"] as JArray;
+                if (idTok != null && nds != null && nds.Count > 0)
+                {
+                    var list = new List<long>(nds.Count);
+                    for (int n = 0; n < nds.Count; n++)
+                        list.Add(nds[n].Value<long>());
+                    wayNodeIds[idTok.Value<long>()] = list;
+                }
+
+                if (el["tags"] is JObject)
+                    taggedWays.Add(el);
+            }
+            else if (string.Equals(type, "relation", StringComparison.Ordinal))
+            {
+                if (el["tags"] is JObject)
+                    taggedRelations.Add(el);
+            }
+        }
+
+        var usedBuildingIds = new HashSet<long>();
+        var relationOuterWayIds = new HashSet<long>();
+
+        // 1. Parse building relations (multipolygons) first so member outer ways are not duplicated.
+        for (int i = 0; i < taggedRelations.Count; i++)
+        {
+            JObject rel = taggedRelations[i];
+            JObject tags = rel["tags"] as JObject;
+            if (tags == null)
+                continue;
+
+            string buildingTag = GetTag(tags, "building");
+            if (string.IsNullOrEmpty(buildingTag) || buildingTag.Equals("no", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            long relId = rel.Value<long>("id");
+            if (usedBuildingIds.Contains(relId))
+                continue;
+
+            JArray members = rel["members"] as JArray;
+            if (members == null || members.Count == 0)
+                continue;
+
+            var outerSegments = new List<List<long>>();
+            var memberWayIds = new List<long>();
+
+            for (int m = 0; m < members.Count; m++)
+            {
+                JObject mem = members[m] as JObject;
+                if (mem == null)
+                    continue;
+                if (!string.Equals(mem.Value<string>("type"), "way", StringComparison.Ordinal))
+                    continue;
+
+                string role = mem.Value<string>("role");
+                if (!string.IsNullOrEmpty(role) && !string.Equals(role, "outer", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                long refId = mem.Value<long>("ref");
+                if (wayNodeIds.TryGetValue(refId, out List<long> seg) && seg.Count >= 2)
+                {
+                    outerSegments.Add(seg);
+                    memberWayIds.Add(refId);
+                }
+            }
+
+            List<Vector2> footprint = BuildLargestOuterPolygon(outerSegments, nodes, originLat, originLon);
+            if (footprint == null || footprint.Count < 3 || GeoMath.PolygonArea(footprint) < 4f)
+                continue;
+
+            OsmBuilding building = CreateBuilding(relId, tags, buildingTag, footprint);
+            dataset.buildings.Add(building);
+            usedBuildingIds.Add(relId);
+
+            for (int w = 0; w < memberWayIds.Count; w++)
+                relationOuterWayIds.Add(memberWayIds[w]);
+        }
+
+        // 2. Parse tagged ways (buildings, parks, water, roads).
+        for (int i = 0; i < taggedWays.Count; i++)
+        {
+            JObject way = taggedWays[i];
+            JObject tags = way["tags"] as JObject;
+            if (tags == null)
+                continue;
+
+            long wayId = way.Value<long>("id");
+            if (!wayNodeIds.TryGetValue(wayId, out List<long> nds) || nds.Count < 2)
+                continue;
+
+            string buildingTag = GetTag(tags, "building");
+            if (!string.IsNullOrEmpty(buildingTag) && !buildingTag.Equals("no", StringComparison.OrdinalIgnoreCase))
+            {
+                if (usedBuildingIds.Contains(wayId) || relationOuterWayIds.Contains(wayId))
+                    continue;
+
+                List<Vector2> footprint = NodesToPolygonXZ(nds, nodes, originLat, originLon);
+                if (footprint.Count >= 3 && GeoMath.PolygonArea(footprint) >= 4f)
+                {
+                    dataset.buildings.Add(CreateBuilding(wayId, tags, buildingTag, footprint));
+                    usedBuildingIds.Add(wayId);
+                }
+                continue;
+            }
+
+            string naturalTag = GetTag(tags, "natural");
+            if (string.Equals(naturalTag, "water", StringComparison.OrdinalIgnoreCase))
+            {
+                List<Vector2> poly = NodesToPolygonXZ(nds, nodes, originLat, originLon);
+                if (poly.Count >= 3 && GeoMath.PolygonArea(poly) >= 4f)
+                {
+                    dataset.areas.Add(new OsmArea
+                    {
+                        osmId = wayId,
+                        kind = "Water",
+                        name = GetTag(tags, "name") ?? string.Empty,
+                        polygonXZ = poly
+                    });
+                }
+                continue;
+            }
+
+            string leisureTag = GetTag(tags, "leisure");
+            string landuseTag = GetTag(tags, "landuse");
+            bool isPark =
+                (!string.IsNullOrEmpty(leisureTag) && ParkLeisureTypes.Contains(leisureTag)) ||
+                (!string.IsNullOrEmpty(landuseTag) && ParkLanduseTypes.Contains(landuseTag)) ||
+                string.Equals(naturalTag, "wood", StringComparison.OrdinalIgnoreCase);
+
+            if (isPark)
+            {
+                List<Vector2> poly = NodesToPolygonXZ(nds, nodes, originLat, originLon);
+                if (poly.Count >= 3 && GeoMath.PolygonArea(poly) >= 4f)
+                {
+                    dataset.areas.Add(new OsmArea
+                    {
+                        osmId = wayId,
+                        kind = "Park",
+                        name = GetTag(tags, "name") ?? string.Empty,
+                        polygonXZ = poly
+                    });
+                }
+                continue;
+            }
+
+            string highwayTag = GetTag(tags, "highway");
+            if (!string.IsNullOrEmpty(highwayTag))
+            {
+                List<Vector2> pts = NodesToPolylineXZ(nds, nodes, originLat, originLon);
+                if (pts.Count >= 2)
+                {
+                    dataset.roads.Add(new OsmRoad
+                    {
+                        osmId = wayId,
+                        highwayType = highwayTag.ToLowerInvariant(),
+                        widthMeters = GetRoadWidthMeters(highwayTag),
+                        pointsXZ = pts
+                    });
+                }
+            }
+        }
+
+        return dataset;
+    }
+
+    private static OsmBuilding CreateBuilding(long osmId, JObject tags, string buildingType, List<Vector2> footprintXZ)
+    {
+        float? taggedHeight = TryParseHeightMeters(GetTag(tags, "height"));
+        int? taggedLevels = TryParseLevels(GetTag(tags, "building:levels"));
+
+        int estimatedFloors;
+        float estimatedHeightMeters;
+        bool isHeightEstimated;
+
+        if (taggedHeight.HasValue && taggedHeight.Value > 1.5f)
+        {
+            // Priority 1: explicit OSM height tag
+            estimatedHeightMeters = taggedHeight.Value;
+            estimatedFloors = Mathf.Max(1, Mathf.RoundToInt(estimatedHeightMeters / DefaultFloorHeightMeters));
+            isHeightEstimated = false;
+        }
+        else if (taggedLevels.HasValue && taggedLevels.Value >= 1)
+        {
+            // Priority 2: explicit OSM building:levels tag
+            estimatedFloors = taggedLevels.Value;
+            estimatedHeightMeters = estimatedFloors * DefaultFloorHeightMeters;
+            isHeightEstimated = false;
+        }
+        else
+        {
+            // Priority 3: Smart Indian height heuristic
+            float areaSqm = GeoMath.PolygonArea(footprintXZ);
+            EstimateIndianBuildingHeight(buildingType, areaSqm, out estimatedFloors, out estimatedHeightMeters);
+            isHeightEstimated = true;
+        }
+
+        return new OsmBuilding
+        {
+            osmId = osmId,
+            name = GetTag(tags, "name") ?? string.Empty,
+            buildingType = string.IsNullOrWhiteSpace(buildingType) ? "yes" : buildingType.Trim().ToLowerInvariant(),
+            footprintXZ = footprintXZ,
+            taggedHeightMeters = taggedHeight,
+            taggedLevels = taggedLevels,
+            estimatedFloors = estimatedFloors,
+            estimatedHeightMeters = estimatedHeightMeters,
+            isHeightEstimated = isHeightEstimated
+        };
+    }
+
+    private static void EstimateIndianBuildingHeight(
+        string buildingType,
+        float footprintAreaSqm,
+        out int floors,
+        out float heightMeters)
+    {
+        string type = string.IsNullOrWhiteSpace(buildingType)
+            ? "yes"
+            : buildingType.Trim().ToLowerInvariant();
+
+        if (type == "apartments" || type == "tower")
+        {
+            if (footprintAreaSqm > 450f)
+            {
+                floors = 10;
+                heightMeters = 31.0f;
+            }
+            else
+            {
+                floors = 5;
+                heightMeters = 15.5f;
+            }
+        }
+        else if (type == "commercial" || type == "office" || type == "retail")
+        {
+            floors = 5;
+            heightMeters = 17.5f;
+        }
+        else if (type == "house" || type == "detached" || type == "villa")
+        {
+            floors = 2;
+            heightMeters = 6.5f;
+        }
+        else
+        {
+            floors = 3;
+            heightMeters = 9.5f;
+        }
+    }
+
+    public static float GetRoadWidthMeters(string highwayType)
+    {
+        if (string.IsNullOrWhiteSpace(highwayType))
+            return 5.0f;
+
+        switch (highwayType.Trim().ToLowerInvariant())
+        {
+            case "primary":
+                return 10.0f;
+            case "secondary":
+                return 8.0f;
+            case "tertiary":
+                return 7.0f;
+            case "residential":
+                return 5.5f;
+            case "service":
+                return 4.0f;
+            case "footway":
+                return 2.0f;
+            default:
+                return 5.0f;
+        }
+    }
+
+    private static float? TryParseHeightMeters(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        string s = raw.Trim().ToLowerInvariant();
+        bool isFeet = false;
+
+        if (s.EndsWith("meters", StringComparison.Ordinal))
+            s = s.Substring(0, s.Length - 6).Trim();
+        else if (s.EndsWith("metres", StringComparison.Ordinal))
+            s = s.Substring(0, s.Length - 6).Trim();
+        else if (s.EndsWith("m", StringComparison.Ordinal))
+            s = s.Substring(0, s.Length - 1).Trim();
+        else if (s.EndsWith("ft", StringComparison.Ordinal))
+        {
+            s = s.Substring(0, s.Length - 2).Trim();
+            isFeet = true;
+        }
+
+        if (float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float value) &&
+            !float.IsNaN(value) && !float.IsInfinity(value) && value > 0f)
+        {
+            return isFeet ? value * 0.3048f : value;
+        }
+
+        return null;
+    }
+
+    private static int? TryParseLevels(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        string s = raw.Trim();
+        if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int intVal) && intVal > 0)
+            return intVal;
+
+        if (float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float floatVal) &&
+            !float.IsNaN(floatVal) && !float.IsInfinity(floatVal) && floatVal >= 1f)
+            return Mathf.RoundToInt(floatVal);
+
+        return null;
+    }
+
+    private static string GetTag(JObject tags, string key)
+    {
+        JToken tok = tags[key];
+        return tok != null && tok.Type != JTokenType.Null ? tok.ToString() : null;
+    }
+
+    private static List<Vector2> NodesToPolygonXZ(
+        List<long> nodeIds,
+        Dictionary<long, (double lat, double lon)> nodes,
+        double originLat,
+        double originLon)
+    {
+        var pts = new List<Vector2>(nodeIds.Count);
+        for (int i = 0; i < nodeIds.Count; i++)
+        {
+            if (nodes.TryGetValue(nodeIds[i], out var coord))
+                pts.Add(GeoMath.LatLonToLocalXZ(coord.lat, coord.lon, originLat, originLon));
+        }
+
+        if (pts.Count > 1 && (pts[0] - pts[pts.Count - 1]).sqrMagnitude < 1e-4f)
+            pts.RemoveAt(pts.Count - 1);
+
+        return pts;
+    }
+
+    private static List<Vector2> NodesToPolylineXZ(
+        List<long> nodeIds,
+        Dictionary<long, (double lat, double lon)> nodes,
+        double originLat,
+        double originLon)
+    {
+        var pts = new List<Vector2>(nodeIds.Count);
+        for (int i = 0; i < nodeIds.Count; i++)
+        {
+            if (nodes.TryGetValue(nodeIds[i], out var coord))
+                pts.Add(GeoMath.LatLonToLocalXZ(coord.lat, coord.lon, originLat, originLon));
+        }
+        return pts;
+    }
+
+    private static List<Vector2> BuildLargestOuterPolygon(
+        List<List<long>> segments,
+        Dictionary<long, (double lat, double lon)> nodes,
+        double originLat,
+        double originLon)
+    {
+        if (segments == null || segments.Count == 0)
+            return null;
+
+        List<List<long>> rings = StitchOuterRings(segments);
+        List<Vector2> bestPoly = null;
+        float bestArea = 0f;
+
+        for (int i = 0; i < rings.Count; i++)
+        {
+            List<Vector2> poly = NodesToPolygonXZ(rings[i], nodes, originLat, originLon);
+            if (poly.Count < 3)
+                continue;
+
+            float area = GeoMath.PolygonArea(poly);
+            if (area > bestArea)
+            {
+                bestArea = area;
+                bestPoly = poly;
+            }
+        }
+
+        return bestPoly;
+    }
+
+    private static List<List<long>> StitchOuterRings(List<List<long>> segments)
+    {
+        var rings = new List<List<long>>();
+        var remaining = new List<List<long>>(segments.Count);
+
+        for (int i = 0; i < segments.Count; i++)
+        {
+            List<long> seg = segments[i];
+            if (seg == null || seg.Count < 2)
+                continue;
+
+            if (seg[0] == seg[seg.Count - 1] && seg.Count >= 4)
+            {
+                rings.Add(new List<long>(seg));
+            }
+            else
+            {
+                remaining.Add(new List<long>(seg));
+            }
+        }
+
+        while (remaining.Count > 0)
+        {
+            List<long> chain = remaining[0];
+            remaining.RemoveAt(0);
+
+            bool extended = true;
+            while (extended && chain[0] != chain[chain.Count - 1])
+            {
+                extended = false;
+                long endNode = chain[chain.Count - 1];
+                long startNode = chain[0];
+
+                for (int i = 0; i < remaining.Count; i++)
+                {
+                    List<long> candidate = remaining[i];
+                    long cStart = candidate[0];
+                    long cEnd = candidate[candidate.Count - 1];
+
+                    if (cStart == endNode)
+                    {
+                        for (int k = 1; k < candidate.Count; k++)
+                            chain.Add(candidate[k]);
+                        remaining.RemoveAt(i);
+                        extended = true;
+                        break;
+                    }
+                    if (cEnd == endNode)
+                    {
+                        for (int k = candidate.Count - 2; k >= 0; k--)
+                            chain.Add(candidate[k]);
+                        remaining.RemoveAt(i);
+                        extended = true;
+                        break;
+                    }
+                    if (cEnd == startNode)
+                    {
+                        var merged = new List<long>(candidate.Count + chain.Count - 1);
+                        merged.AddRange(candidate);
+                        for (int k = 1; k < chain.Count; k++)
+                            merged.Add(chain[k]);
+                        chain = merged;
+                        remaining.RemoveAt(i);
+                        extended = true;
+                        break;
+                    }
+                    if (cStart == startNode)
+                    {
+                        var merged = new List<long>(candidate.Count + chain.Count - 1);
+                        for (int k = candidate.Count - 1; k >= 1; k--)
+                            merged.Add(candidate[k]);
+                        merged.AddRange(chain);
+                        chain = merged;
+                        remaining.RemoveAt(i);
+                        extended = true;
+                        break;
+                    }
+                }
+            }
+
+            if (chain.Count >= 3)
+                rings.Add(chain);
+        }
+
+        return rings;
+    }
+
+    private static List<NominatimPlace> ParseNominatimJson(string rawJson)
+    {
+        var results = new List<NominatimPlace>();
+        if (string.IsNullOrWhiteSpace(rawJson))
+            return results;
+
+        JArray arr = JArray.Parse(rawJson);
+        for (int i = 0; i < arr.Count; i++)
+        {
+            JObject item = arr[i] as JObject;
+            if (item == null)
+                continue;
+
+            string display = item.Value<string>("display_name");
+            string latStr = item.Value<string>("lat");
+            string lonStr = item.Value<string>("lon");
+
+            if (double.TryParse(latStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double lat) &&
+                double.TryParse(lonStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double lon))
+            {
+                results.Add(new NominatimPlace
+                {
+                    displayName = string.IsNullOrWhiteSpace(display)
+                        ? string.Format(CultureInfo.InvariantCulture, "{0:F4}, {1:F4}", lat, lon)
+                        : display,
+                    lat = lat,
+                    lon = lon
+                });
+            }
+        }
+
+        return results;
+    }
+
+    private static void TryWriteCache(string cachePath, string rawJson)
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(cachePath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                Directory.CreateDirectory(dir);
+            File.WriteAllText(cachePath, rawJson, Encoding.UTF8);
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning($"[OsmDataClient] Failed to write disk cache ({cachePath}): {ex.Message}");
+        }
+    }
+}
+
+```
+
+---
+
+## 19. Assets/Scripts/MapTileGroundBuilder.cs
+```csharp
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using UnityEngine;
+using UnityEngine.Networking;
+using UnityEngine.Rendering;
+
+/// <summary>
+/// Headless MonoBehaviour that builds an aligned map/satellite or matte clay ground plane
+/// at y = 0.01m under a parent root, stitching a 5x5 slippy-map tile grid with PNG disk caching
+/// and an opaque radial horizon fade to #E2DFD7 for crisp URP shadow reception.
+/// </summary>
+public class MapTileGroundBuilder : MonoBehaviour
+{
+    public const string StyleCleanMap = "CleanMap";
+    public const string StyleSatellite = "Satellite";
+    public const string StyleClayOnly = "ClayOnly";
+
+    public static readonly string[] SupportedStyles = { StyleCleanMap, StyleSatellite, StyleClayOnly };
+
+    const float GroundY = 0.01f;
+    const int GridHalfExtent = 2; // 5x5 grid: -2..+2
+    const int GridSize = GridHalfExtent * 2 + 1;
+    const int TilePixelSize = 256;
+    const int MaxConcurrentRequests = 5;
+    const int RequestTimeoutSeconds = 10;
+    const int ClayDiscSegments = 64;
+    const string UserAgentHeader = "InteriorPrototypeUnity/1.0";
+
+    static readonly Color MatteClayColor = new Color(0xE2 / 255f, 0xDF / 255f, 0xD7 / 255f, 1f);
+    static readonly Color32 MatteClayColor32 = new Color32(0xE2, 0xDF, 0xD7, 0xFF);
+
+    static readonly int BaseMapId = Shader.PropertyToID("_BaseMap");
+    static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
+    static readonly int SmoothnessId = Shader.PropertyToID("_Smoothness");
+    static readonly int MetallicId = Shader.PropertyToID("_Metallic");
+
+    public string CurrentStyle { get; private set; } = StyleCleanMap;
+    public bool IsLoading { get; private set; }
+
+    GameObject groundObject;
+    Mesh groundMesh;
+    Material groundMaterial;
+    Texture2D stitchedTexture;
+    Coroutine activeCoroutine;
+    int buildGeneration;
+
+    struct TileSlot
+    {
+        public int GridCol; // 0 = Westmost, 4 = Eastmost
+        public int GridRow; // 0 = Southmost, 4 = Northmost
+        public int TileX;
+        public int TileY;
+        public string CachePath;
+        public string Url;
+    }
+
+    void OnDestroy()
+    {
+        ClearGround();
+    }
+
+    public void BuildGround(
+        Transform parentRoot,
+        double originLat,
+        double originLon,
+        float radiusMeters,
+        string style,
+        Action<string> onComplete = null)
+    {
+        string normalizedStyle = NormalizeStyle(style);
+        CurrentStyle = normalizedStyle;
+        float clampedRadius = float.IsFinite(radiusMeters) ? Mathf.Clamp(radiusMeters, 50f, 1000f) : 250f;
+        Transform targetParent = parentRoot != null ? parentRoot : transform;
+
+        StopActiveLoad();
+        int generation = ++buildGeneration;
+
+        if (string.Equals(normalizedStyle, StyleClayOnly, StringComparison.Ordinal))
+        {
+            IsLoading = false;
+            BuildClayDisc(targetParent, clampedRadius);
+            onComplete?.Invoke(CurrentStyle);
+            return;
+        }
+
+        // Place matte clay disc immediately so ground receives shadows while tiles load.
+        BuildClayDisc(targetParent, clampedRadius);
+
+        if (!Application.isPlaying || !isActiveAndEnabled)
+        {
+            // Synchronous fallback (cache-only) when coroutines cannot tick (e.g. Edit Mode or inactive GO).
+            BuildTilesSynchronouslyFromCache(targetParent, originLat, originLon, clampedRadius, normalizedStyle);
+            IsLoading = false;
+            onComplete?.Invoke(CurrentStyle);
+            return;
+        }
+
+        IsLoading = true;
+        activeCoroutine = StartCoroutine(BuildTilesCoroutine(
+            generation,
+            targetParent,
+            originLat,
+            originLon,
+            clampedRadius,
+            normalizedStyle,
+            onComplete));
+    }
+
+    public void ClearGround()
+    {
+        buildGeneration++;
+        StopActiveLoad();
+        IsLoading = false;
+        DestroyVisuals();
+    }
+
+    void StopActiveLoad()
+    {
+        if (activeCoroutine != null)
+        {
+            StopCoroutine(activeCoroutine);
+            activeCoroutine = null;
+        }
+    }
+
+    void DestroyVisuals()
+    {
+        if (groundObject != null)
+        {
+            SafeDestroy(groundObject);
+            groundObject = null;
+        }
+
+        if (groundMesh != null)
+        {
+            SafeDestroy(groundMesh);
+            groundMesh = null;
+        }
+
+        if (groundMaterial != null)
+        {
+            SafeDestroy(groundMaterial);
+            groundMaterial = null;
+        }
+
+        if (stitchedTexture != null)
+        {
+            SafeDestroy(stitchedTexture);
+            stitchedTexture = null;
+        }
+    }
+
+    IEnumerator BuildTilesCoroutine(
+        int generation,
+        Transform parentRoot,
+        double originLat,
+        double originLon,
+        float radiusMeters,
+        string style,
+        Action<string> onComplete)
+    {
+        int zoom = radiusMeters >= 200f ? 17 : 18;
+        List<TileSlot> slots = BuildTileGrid(originLat, originLon, zoom, style, out Rect unionRect);
+
+        int stitchedSize = GridSize * TilePixelSize;
+        Color32[] stitchedPixels = CreateFilledBuffer(stitchedSize * stitchedSize, MatteClayColor32);
+        var pendingDownloads = new List<TileSlot>();
+
+        Texture2D decodeTex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+        UnityWebRequest[] activeRequests = null;
+        try
+        {
+            for (int i = 0; i < slots.Count; i++)
+            {
+                TileSlot slot = slots[i];
+                if (TryLoadCachedTile(slot.CachePath, decodeTex))
+                {
+                    BlitTileIntoStitched(decodeTex, stitchedPixels, stitchedSize, slot.GridCol, slot.GridRow);
+                }
+                else
+                {
+                    pendingDownloads.Add(slot);
+                }
+            }
+
+            // Download missing tiles in small polite parallel batches.
+            int nextIndex = 0;
+            while (nextIndex < pendingDownloads.Count)
+            {
+                if (generation != buildGeneration)
+                {
+                    yield break;
+                }
+
+                int batchCount = Mathf.Min(MaxConcurrentRequests, pendingDownloads.Count - nextIndex);
+                activeRequests = new UnityWebRequest[batchCount];
+                var ops = new UnityWebRequestAsyncOperation[batchCount];
+                var batchSlots = new TileSlot[batchCount];
+
+                for (int b = 0; b < batchCount; b++)
+                {
+                    TileSlot slot = pendingDownloads[nextIndex + b];
+                    batchSlots[b] = slot;
+
+                    UnityWebRequest req = UnityWebRequest.Get(slot.Url);
+                    req.SetRequestHeader("User-Agent", UserAgentHeader);
+                    req.timeout = RequestTimeoutSeconds;
+                    activeRequests[b] = req;
+                    ops[b] = req.SendWebRequest();
+                }
+
+                nextIndex += batchCount;
+
+                while (true)
+                {
+                    if (generation != buildGeneration)
+                    {
+                        yield break;
+                    }
+
+                    bool allDone = true;
+                    for (int b = 0; b < batchCount; b++)
+                    {
+                        if (!ops[b].isDone)
+                        {
+                            allDone = false;
+                            break;
+                        }
+                    }
+
+                    if (allDone)
+                    {
+                        break;
+                    }
+
+                    yield return null;
+                }
+
+                for (int b = 0; b < batchCount; b++)
+                {
+                    UnityWebRequest req = activeRequests[b];
+                    TileSlot slot = batchSlots[b];
+
+                    if (req != null &&
+                        req.result == UnityWebRequest.Result.Success &&
+                        req.downloadHandler != null &&
+                        req.downloadHandler.data != null &&
+                        req.downloadHandler.data.Length > 0)
+                    {
+                        byte[] bytes = req.downloadHandler.data;
+                        TryWriteCacheFile(slot.CachePath, bytes);
+
+                        if (ImageConversion.LoadImage(decodeTex, bytes, false))
+                        {
+                            BlitTileIntoStitched(decodeTex, stitchedPixels, stitchedSize, slot.GridCol, slot.GridRow);
+                        }
+                    }
+
+                    req?.Dispose();
+                    activeRequests[b] = null;
+                }
+
+                activeRequests = null;
+            }
+        }
+        finally
+        {
+            DisposeRequests(activeRequests);
+            SafeDestroy(decodeTex);
+        }
+
+        if (generation != buildGeneration || parentRoot == null)
+        {
+            if (generation == buildGeneration)
+            {
+                activeCoroutine = null;
+                IsLoading = false;
+            }
+            yield break;
+        }
+
+        ApplyRadialHorizonFade(stitchedPixels, stitchedSize, unionRect, radiusMeters);
+        BuildTexturedQuad(parentRoot, unionRect, stitchedPixels, stitchedSize, style);
+
+        activeCoroutine = null;
+        IsLoading = false;
+        onComplete?.Invoke(CurrentStyle);
+    }
+
+    void BuildTilesSynchronouslyFromCache(
+        Transform parentRoot,
+        double originLat,
+        double originLon,
+        float radiusMeters,
+        string style)
+    {
+        int zoom = radiusMeters >= 200f ? 17 : 18;
+        List<TileSlot> slots = BuildTileGrid(originLat, originLon, zoom, style, out Rect unionRect);
+
+        int stitchedSize = GridSize * TilePixelSize;
+        Color32[] stitchedPixels = CreateFilledBuffer(stitchedSize * stitchedSize, MatteClayColor32);
+
+        Texture2D decodeTex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+        bool anyCached = false;
+        try
+        {
+            for (int i = 0; i < slots.Count; i++)
+            {
+                if (TryLoadCachedTile(slots[i].CachePath, decodeTex))
+                {
+                    BlitTileIntoStitched(decodeTex, stitchedPixels, stitchedSize, slots[i].GridCol, slots[i].GridRow);
+                    anyCached = true;
+                }
+            }
+        }
+        finally
+        {
+            SafeDestroy(decodeTex);
+        }
+
+        if (!anyCached)
+        {
+            return;
+        }
+
+        ApplyRadialHorizonFade(stitchedPixels, stitchedSize, unionRect, radiusMeters);
+        BuildTexturedQuad(parentRoot, unionRect, stitchedPixels, stitchedSize, style);
+    }
+
+    List<TileSlot> BuildTileGrid(
+        double originLat,
+        double originLon,
+        int zoom,
+        string style,
+        out Rect unionRect)
+    {
+        (int centerX, int centerY) = GeoMath.LatLonToTileXY(originLat, originLon, zoom);
+        int maxTiles = 1 << zoom;
+        string cacheDir = Path.Combine(Application.persistentDataPath, "GeoCache", "Tiles", style);
+
+        var slots = new List<TileSlot>(GridSize * GridSize);
+        float minX = float.PositiveInfinity;
+        float minZ = float.PositiveInfinity;
+        float maxX = float.NegativeInfinity;
+        float maxZ = float.NegativeInfinity;
+
+        for (int dy = -GridHalfExtent; dy <= GridHalfExtent; dy++)
+        {
+            int tileY = Mathf.Clamp(centerY + dy, 0, maxTiles - 1);
+            // Slippy Y increases southward; Unity texture row 0 is southmost (dy = +GridHalfExtent).
+            int gridRow = GridHalfExtent - dy;
+
+            for (int dx = -GridHalfExtent; dx <= GridHalfExtent; dx++)
+            {
+                int tileX = ((centerX + dx) % maxTiles + maxTiles) % maxTiles;
+                int gridCol = dx + GridHalfExtent;
+
+                Rect tileRect = GeoMath.TileBoundsToLocalRect(tileX, tileY, zoom, originLat, originLon);
+                if (tileRect.xMin < minX) minX = tileRect.xMin;
+                if (tileRect.yMin < minZ) minZ = tileRect.yMin;
+                if (tileRect.xMax > maxX) maxX = tileRect.xMax;
+                if (tileRect.yMax > maxZ) maxZ = tileRect.yMax;
+
+                slots.Add(new TileSlot
+                {
+                    GridCol = gridCol,
+                    GridRow = gridRow,
+                    TileX = tileX,
+                    TileY = tileY,
+                    CachePath = Path.Combine(cacheDir, $"{zoom}_{tileX}_{tileY}.png"),
+                    Url = BuildTileUrl(style, zoom, tileX, tileY)
+                });
+            }
+        }
+
+        unionRect = Rect.MinMaxRect(minX, minZ, maxX, maxZ);
+        return slots;
+    }
+
+    void BuildTexturedQuad(
+        Transform parentRoot,
+        Rect unionRect,
+        Color32[] pixels,
+        int texSize,
+        string style)
+    {
+        DestroyVisuals();
+
+        stitchedTexture = new Texture2D(texSize, texSize, TextureFormat.RGBA32, true)
+        {
+            name = $"MapTileGround_{style}",
+            wrapMode = TextureWrapMode.Clamp,
+            filterMode = FilterMode.Bilinear,
+            anisoLevel = 8
+        };
+        stitchedTexture.SetPixels32(pixels);
+        stitchedTexture.Apply(updateMipmaps: true, makeNoLongerReadable: true);
+
+        groundMesh = CreateQuadMesh(unionRect, GroundY);
+        groundMaterial = CreateUrpLitMaterial(Color.white, stitchedTexture);
+        groundObject = CreateGroundObject(parentRoot, $"GeoMapGround_{style}", groundMesh, groundMaterial);
+    }
+
+    void BuildClayDisc(Transform parentRoot, float radiusMeters)
+    {
+        DestroyVisuals();
+
+        groundMesh = CreateDiscMesh(radiusMeters, GroundY, ClayDiscSegments);
+        groundMaterial = CreateUrpLitMaterial(MatteClayColor, null);
+        groundObject = CreateGroundObject(parentRoot, "GeoMapGround_ClayOnly", groundMesh, groundMaterial);
+    }
+
+    static GameObject CreateGroundObject(Transform parentRoot, string name, Mesh mesh, Material material)
+    {
+        var go = new GameObject(name);
+        if (parentRoot != null)
+        {
+            go.transform.SetParent(parentRoot, false);
+        }
+        go.transform.localPosition = Vector3.zero;
+        go.transform.localRotation = Quaternion.identity;
+        go.transform.localScale = Vector3.one;
+
+        var mf = go.AddComponent<MeshFilter>();
+        mf.sharedMesh = mesh;
+
+        var mr = go.AddComponent<MeshRenderer>();
+        mr.sharedMaterial = material;
+        mr.shadowCastingMode = ShadowCastingMode.Off;
+        mr.receiveShadows = true;
+
+        return go;
+    }
+
+    static Mesh CreateQuadMesh(Rect rect, float y)
+    {
+        var mesh = new Mesh { name = "GeoMapGroundQuad" };
+        mesh.vertices = new[]
+        {
+            new Vector3(rect.xMin, y, rect.yMin),
+            new Vector3(rect.xMin, y, rect.yMax),
+            new Vector3(rect.xMax, y, rect.yMax),
+            new Vector3(rect.xMax, y, rect.yMin)
+        };
+        mesh.normals = new[]
+        {
+            Vector3.up,
+            Vector3.up,
+            Vector3.up,
+            Vector3.up
+        };
+        mesh.uv = new[]
+        {
+            new Vector2(0f, 0f),
+            new Vector2(0f, 1f),
+            new Vector2(1f, 1f),
+            new Vector2(1f, 0f)
+        };
+        mesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+
+    static Mesh CreateDiscMesh(float radius, float y, int segments)
+    {
+        var mesh = new Mesh { name = "GeoMapGroundClayDisc" };
+        var verts = new Vector3[segments + 1];
+        var normals = new Vector3[segments + 1];
+        var uvs = new Vector2[segments + 1];
+        var tris = new int[segments * 3];
+
+        verts[0] = new Vector3(0f, y, 0f);
+        normals[0] = Vector3.up;
+        uvs[0] = new Vector2(0.5f, 0.5f);
+
+        float step = Mathf.PI * 2f / segments;
+        for (int i = 0; i < segments; i++)
+        {
+            // Clockwise angle from +Z so triangle (0, i+1, next) faces +Y in Unity's left-handed coords.
+            float angle = i * step;
+            float sin = Mathf.Sin(angle);
+            float cos = Mathf.Cos(angle);
+
+            verts[i + 1] = new Vector3(sin * radius, y, cos * radius);
+            normals[i + 1] = Vector3.up;
+            uvs[i + 1] = new Vector2(0.5f + sin * 0.5f, 0.5f + cos * 0.5f);
+
+            int next = (i + 1) % segments + 1;
+            int ti = i * 3;
+            tris[ti] = 0;
+            tris[ti + 1] = i + 1;
+            tris[ti + 2] = next;
+        }
+
+        mesh.vertices = verts;
+        mesh.normals = normals;
+        mesh.uv = uvs;
+        mesh.triangles = tris;
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+
+    static Material CreateUrpLitMaterial(Color baseColor, Texture2D baseMap)
+    {
+        Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+        if (shader == null)
+        {
+            shader = Shader.Find("Standard");
+        }
+
+        var mat = new Material(shader)
+        {
+            name = baseMap != null ? $"Mat_{baseMap.name}" : "Mat_GeoMapGroundClay"
+        };
+
+        if (mat.HasProperty(BaseColorId)) mat.SetColor(BaseColorId, baseColor);
+        mat.color = baseColor;
+
+        if (baseMap != null)
+        {
+            if (mat.HasProperty(BaseMapId)) mat.SetTexture(BaseMapId, baseMap);
+            mat.mainTexture = baseMap;
+        }
+
+        if (mat.HasProperty(SmoothnessId)) mat.SetFloat(SmoothnessId, 0.08f);
+        if (mat.HasProperty(MetallicId)) mat.SetFloat(MetallicId, 0f);
+        return mat;
+    }
+
+    static void ApplyRadialHorizonFade(Color32[] pixels, int texSize, Rect unionRect, float radiusMeters)
+    {
+        float outerRadius = Mathf.Max(radiusMeters, 10f);
+        float innerRadius = outerRadius * 0.88f;
+        float invFadeBand = 1f / Mathf.Max(outerRadius - innerRadius, 0.001f);
+        float invSize = 1f / texSize;
+
+        byte clayR = MatteClayColor32.r;
+        byte clayG = MatteClayColor32.g;
+        byte clayB = MatteClayColor32.b;
+
+        for (int py = 0; py < texSize; py++)
+        {
+            float v = (py + 0.5f) * invSize;
+            float localZ = Mathf.Lerp(unionRect.yMin, unionRect.yMax, v);
+            float z2 = localZ * localZ;
+            int rowOffset = py * texSize;
+
+            for (int px = 0; px < texSize; px++)
+            {
+                float u = (px + 0.5f) * invSize;
+                float localX = Mathf.Lerp(unionRect.xMin, unionRect.xMax, u);
+                float dist = Mathf.Sqrt(localX * localX + z2);
+
+                if (dist <= innerRadius)
+                {
+                    continue;
+                }
+
+                int idx = rowOffset + px;
+                if (dist >= outerRadius)
+                {
+                    pixels[idx] = MatteClayColor32;
+                }
+                else
+                {
+                    float t = (dist - innerRadius) * invFadeBand;
+                    t = t * t * (3f - 2f * t); // Smoothstep
+
+                    Color32 src = pixels[idx];
+                    pixels[idx] = new Color32(
+                        (byte)Mathf.RoundToInt(src.r + (clayR - src.r) * t),
+                        (byte)Mathf.RoundToInt(src.g + (clayG - src.g) * t),
+                        (byte)Mathf.RoundToInt(src.b + (clayB - src.b) * t),
+                        255);
+                }
+            }
+        }
+    }
+
+    static void BlitTileIntoStitched(
+        Texture2D tileTex,
+        Color32[] stitched,
+        int stitchedSize,
+        int gridCol,
+        int gridRow)
+    {
+        int srcW = tileTex.width;
+        int srcH = tileTex.height;
+        if (srcW <= 0 || srcH <= 0)
+        {
+            return;
+        }
+
+        Color32[] srcPixels = tileTex.GetPixels32();
+        int dstOffsetX = gridCol * TilePixelSize;
+        int dstOffsetY = gridRow * TilePixelSize;
+
+        if (srcW == TilePixelSize && srcH == TilePixelSize)
+        {
+            for (int y = 0; y < TilePixelSize; y++)
+            {
+                int srcRowStart = y * TilePixelSize;
+                int dstRowStart = (dstOffsetY + y) * stitchedSize + dstOffsetX;
+                Array.Copy(srcPixels, srcRowStart, stitched, dstRowStart, TilePixelSize);
+            }
+        }
+        else
+        {
+            for (int y = 0; y < TilePixelSize; y++)
+            {
+                int sy = Mathf.Clamp((int)((y + 0.5f) * srcH / TilePixelSize), 0, srcH - 1);
+                int srcRowStart = sy * srcW;
+                int dstRowStart = (dstOffsetY + y) * stitchedSize + dstOffsetX;
+
+                for (int x = 0; x < TilePixelSize; x++)
+                {
+                    int sx = Mathf.Clamp((int)((x + 0.5f) * srcW / TilePixelSize), 0, srcW - 1);
+                    stitched[dstRowStart + x] = srcPixels[srcRowStart + sx];
+                }
+            }
+        }
+    }
+
+    static bool TryLoadCachedTile(string cachePath, Texture2D decodeTex)
+    {
+        if (string.IsNullOrEmpty(cachePath) || !File.Exists(cachePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(cachePath);
+            if (bytes == null || bytes.Length == 0)
+            {
+                return false;
+            }
+            return ImageConversion.LoadImage(decodeTex, bytes, false);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static void TryWriteCacheFile(string cachePath, byte[] bytes)
+    {
+        if (string.IsNullOrEmpty(cachePath) || bytes == null || bytes.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            string dir = Path.GetDirectoryName(cachePath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            File.WriteAllBytes(cachePath, bytes);
+        }
+        catch
+        {
+            // Ignore disk cache write failures silently so offline/restricted environments remain clean.
+        }
+    }
+
+    static string BuildTileUrl(string style, int zoom, int tileX, int tileY)
+    {
+        if (string.Equals(style, StyleSatellite, StringComparison.Ordinal))
+        {
+            return $"https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{zoom}/{tileY}/{tileX}";
+        }
+
+        return $"https://basemaps.cartocdn.com/light_all/{zoom}/{tileX}/{tileY}.png";
+    }
+
+    static string NormalizeStyle(string style)
+    {
+        if (string.IsNullOrWhiteSpace(style))
+        {
+            return StyleCleanMap;
+        }
+
+        string trimmed = style.Trim();
+        for (int i = 0; i < SupportedStyles.Length; i++)
+        {
+            if (string.Equals(SupportedStyles[i], trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return SupportedStyles[i];
+            }
+        }
+
+        return StyleCleanMap;
+    }
+
+    static Color32[] CreateFilledBuffer(int length, Color32 fill)
+    {
+        var buffer = new Color32[length];
+        for (int i = 0; i < length; i++)
+        {
+            buffer[i] = fill;
+        }
+        return buffer;
+    }
+
+    static void DisposeRequests(UnityWebRequest[] requests)
+    {
+        if (requests == null) return;
+        for (int i = 0; i < requests.Length; i++)
+        {
+            requests[i]?.Dispose();
+        }
+    }
+
+    static void SafeDestroy(UnityEngine.Object obj)
+    {
+        if (obj == null) return;
+        if (Application.isPlaying)
+        {
+            Destroy(obj);
+        }
+        else
+        {
+            DestroyImmediate(obj);
+        }
+    }
+}
+
+```
+
+---
+
+## 20. Assets/Scripts/GeoContextController.cs
+```csharp
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+/// <summary>
+/// Thin provider interface so alternative 3D surroundings backends (e.g. Cesium / Google 3D Tiles)
+/// can plug in alongside the default OpenStreetMap Overpass extrusion pipeline.
+/// </summary>
+public interface ISurroundingsProvider
+{
+    bool IsGeoActive { get; }
+    double CurrentLat { get; }
+    double CurrentLon { get; }
+    float CurrentRadiusMeters { get; }
+
+    void LoadLocation(double lat, double lon, float radiusMeters, string label = "Custom Pin", bool forceRefresh = false);
+    void ClearGeoContext();
+}
+
+/// <summary>
+/// Attached to every extruded OSM surrounding building so TowerOverview clicks can inspect,
+/// override floor height, or hide individual neighboring structures.
+/// </summary>
+public class OsmBuildingHandle : MonoBehaviour
+{
+    public long osmId;
+    public string baseName;
+    public string displayName;
+    public int floors;
+    public bool isHeightEstimated;
+    public bool isOverridden;
+    public List<Vector2> footprintXZ;
+    public MeshFilter meshFilter;
+    public MeshCollider meshCollider;
+    public MeshRenderer meshRenderer;
+}
+
+/// <summary>
+/// Summary metadata emitted when a 250m surrounding context finishes loading.
+/// </summary>
+public class GeoContextSummary
+{
+    public int buildingCount;
+    public int clippedCount;
+    public int parkCount;
+    public int waterCount;
+    public int roadCount;
+    public string label;
+    public double lat;
+    public double lon;
+    public float radiusMeters;
+    public bool fromCache;
+}
+
+/// <summary>
+/// Headless MonoBehaviour orchestrating real-world 250m surroundings:
+/// fetches OSM data (or loads offline samples), clips the origin plot, extrudes buildings on Layer 2
+/// for SunlightAuditUtility, scatters trees in parks, drapes map/satellite ground tiles under
+/// SocietyLayoutController.GroundAnchor, syncs North rotation with SunlightController, and manages
+/// per-building floor/hide overrides.
+/// </summary>
+public class GeoContextController : MonoBehaviour, ISurroundingsProvider
+{
+    const int ObstructionLayer = 2; // Unity built-in "Ignore Raycast" layer (SunlightAuditUtility.ObstructionLayerMask)
+    const int MinOverrideFloors = 1;
+    const int MaxOverrideFloors = 80;
+    const float DefaultFloorHeightMeters = OsmDataClient.DefaultFloorHeightMeters;
+    const float ParkElevationY = 0.05f;
+    const float WaterElevationY = 0.04f;
+    const float RoadElevationY = 0.03f;
+    const int MinParkTrees = 4;
+    const int MaxParkTrees = 40;
+
+    static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
+    static readonly int SmoothnessId = Shader.PropertyToID("_Smoothness");
+    static readonly int MetallicId = Shader.PropertyToID("_Metallic");
+
+    static readonly Color TaggedBuildingColor = Hex(0xE6, 0xE0, 0xD6);
+    static readonly Color EstimatedBuildingColor = Hex(0xD8, 0xD5, 0xCF);
+    static readonly Color OverrideBuildingColor = Hex(0xD9, 0x8C, 0x6C);
+    static readonly Color ParkColor = Hex(0xA3, 0xBD, 0x96);
+    static readonly Color WaterColor = Hex(0x9B, 0xBA, 0xC8);
+    static readonly Color RoadColor = Hex(0xCF, 0xBC, 0xB4);
+    static readonly Color TrunkColor = Hex(0x7B, 0x66, 0x52);
+    static readonly Color CrownColorA = Hex(0x7A, 0x99, 0x6C);
+    static readonly Color CrownColorB = Hex(0x6D, 0x8C, 0x61);
+
+    public event Action<string> OnStatusChanged;
+    public event Action<GeoContextSummary> OnContextLoaded;
+    public event Action OnOverridesChanged;
+
+    public bool IsGeoActive { get; private set; }
+    public double CurrentLat { get; private set; }
+    public double CurrentLon { get; private set; }
+    public float CurrentRadiusMeters { get; private set; } = 250f;
+    public string CurrentLabel { get; private set; } = "";
+    public string CurrentMapStyle { get; private set; } = MapTileGroundBuilder.StyleCleanMap;
+    public string LastStatus { get; private set; } = "No real-world map loaded.";
+    public GeoContextSummary LastSummary { get; private set; }
+    public OsmBuildingHandle SelectedHandle { get; private set; }
+    public Transform GeoContextRoot => geoContextRoot;
+    public float PlotClearanceMeters = 2.0f;
+
+    InteriorPrototype app;
+    SunlightController sunlightController;
+    SocietyLayoutController societyController;
+    MapTileGroundBuilder groundBuilder;
+
+    Transform geoContextRoot;
+    Transform buildingsRoot;
+    Transform areasRoot;
+    Transform roadsRoot;
+
+    OsmContextDataset currentDataset;
+    Coroutine activeRequest;
+    bool subscribedToSun;
+    float lastAppliedNorthDeg = float.NaN;
+
+    readonly Dictionary<long, OsmBuildingHandle> handlesById = new Dictionary<long, OsmBuildingHandle>();
+    readonly Dictionary<long, InteriorPrototype.OsmBuildingOverride> overridesById = new Dictionary<long, InteriorPrototype.OsmBuildingOverride>();
+    readonly List<Mesh> ownedMeshes = new List<Mesh>();
+    readonly Dictionary<long, Material> materialCache = new Dictionary<long, Material>();
+
+    void Awake()
+    {
+        ResolveDependencies();
+    }
+
+    void OnEnable()
+    {
+        ResolveDependencies();
+        EnsureSunSubscription();
+    }
+
+    void Start()
+    {
+        ResolveDependencies();
+        EnsureSunSubscription();
+    }
+
+    void OnDisable()
+    {
+        UnsubscribeSun();
+    }
+
+    void OnDestroy()
+    {
+        UnsubscribeSun();
+        CancelActiveRequest();
+        ClearSceneVisuals();
+
+        foreach (var kv in materialCache)
+        {
+            SafeDestroy(kv.Value);
+        }
+        materialCache.Clear();
+
+        if (geoContextRoot != null)
+        {
+            SafeDestroy(geoContextRoot.gameObject);
+            geoContextRoot = null;
+        }
+    }
+
+    public void LoadLocation(double lat, double lon, float radiusMeters, string label = "Custom Pin", bool forceRefresh = false)
+    {
+        if (!double.IsFinite(lat) || !double.IsFinite(lon))
+        {
+            EmitStatus("Invalid coordinates.");
+            return;
+        }
+
+        ResolveDependencies();
+        CancelActiveRequest();
+
+        double clampedLat = Math.Max(-85.0, Math.Min(85.0, lat));
+        double clampedLon = Math.Max(-180.0, Math.Min(180.0, lon));
+        float clampedRadius = Mathf.Clamp(float.IsFinite(radiusMeters) ? radiusMeters : 250f, 50f, 500f);
+        string resolvedLabel = string.IsNullOrWhiteSpace(label) ? $"{clampedLat:F4}, {clampedLon:F4}" : label.Trim();
+
+        EmitStatus($"Fetching {clampedRadius:F0}m surroundings for {resolvedLabel}...");
+        activeRequest = StartCoroutine(FetchLocationCoroutine(clampedLat, clampedLon, clampedRadius, resolvedLabel, forceRefresh));
+    }
+
+    public void LoadLocationFromInput(string queryOrUrl, float radiusMeters)
+    {
+        if (string.IsNullOrWhiteSpace(queryOrUrl))
+        {
+            EmitStatus("Enter a place name, lat,lon, or Google Maps URL.");
+            return;
+        }
+
+        string trimmed = queryOrUrl.Trim();
+        float clampedRadius = Mathf.Clamp(float.IsFinite(radiusMeters) ? radiusMeters : 250f, 50f, 500f);
+
+        if (IsOfflineSampleName(trimmed))
+        {
+            LoadOfflineSample(trimmed);
+            return;
+        }
+
+        if (GeoMath.TryParseLocationInput(trimmed, out double lat, out double lon))
+        {
+            LoadLocation(lat, lon, clampedRadius, $"{lat:F4}, {lon:F4}", false);
+            return;
+        }
+
+        ResolveDependencies();
+        CancelActiveRequest();
+        EmitStatus($"Searching \"{trimmed}\"...");
+        activeRequest = StartCoroutine(SearchAndLoadCoroutine(trimmed, clampedRadius));
+    }
+
+    public void LoadOfflineSample(string sampleName)
+    {
+        ResolveDependencies();
+        CancelActiveRequest();
+
+        OsmContextDataset dataset = OsmDataClient.LoadOfflineSample(sampleName);
+        if (dataset == null)
+        {
+            EmitStatus($"Offline sample '{sampleName}' not found.");
+            return;
+        }
+
+        string canonicalLabel = NormalizeSampleLabel(sampleName, dataset.sourceLabel);
+        ApplyDataset(dataset, canonicalLabel, useOfflineClayFallbackWhenOffline: true);
+    }
+
+    public void SetMapGroundStyle(string style)
+    {
+        string normalized = NormalizeMapStyle(style);
+        if (string.Equals(CurrentMapStyle, normalized, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        CurrentMapStyle = normalized;
+        if (IsGeoActive && currentDataset != null)
+        {
+            UpdateRoadVisibility();
+            RebuildGroundTiles();
+            EmitStatus($"Map ground style: {CurrentMapStyle}");
+        }
+    }
+
+    public void SetBuildingFloorsOverride(long osmId, int floors)
+    {
+        int clamped = Mathf.Clamp(floors, MinOverrideFloors, MaxOverrideFloors);
+        if (!overridesById.TryGetValue(osmId, out var ov))
+        {
+            ov = new InteriorPrototype.OsmBuildingOverride { osmId = osmId, floors = clamped, hidden = false };
+            overridesById[osmId] = ov;
+        }
+        else
+        {
+            ov.floors = clamped;
+            ov.hidden = false;
+        }
+
+        if (handlesById.TryGetValue(osmId, out OsmBuildingHandle handle) && handle != null)
+        {
+            ApplyOverrideToHandle(handle, ov);
+            Physics.SyncTransforms();
+        }
+
+        OnOverridesChanged?.Invoke();
+    }
+
+    public void SetBuildingHidden(long osmId, bool hidden)
+    {
+        if (!overridesById.TryGetValue(osmId, out var ov))
+        {
+            int curFloors = handlesById.TryGetValue(osmId, out var h) && h != null ? h.floors : 3;
+            ov = new InteriorPrototype.OsmBuildingOverride { osmId = osmId, floors = curFloors, hidden = hidden };
+            overridesById[osmId] = ov;
+        }
+        else
+        {
+            ov.hidden = hidden;
+        }
+
+        if (handlesById.TryGetValue(osmId, out OsmBuildingHandle handle) && handle != null)
+        {
+            handle.gameObject.SetActive(!hidden);
+            if (hidden && SelectedHandle == handle)
+            {
+                SetSelectedBuilding(null);
+            }
+            Physics.SyncTransforms();
+        }
+
+        OnOverridesChanged?.Invoke();
+    }
+
+    public void SetSelectedBuilding(OsmBuildingHandle handle)
+    {
+        if (SelectedHandle == handle) return;
+
+        OsmBuildingHandle previous = SelectedHandle;
+        SelectedHandle = handle;
+
+        if (previous != null)
+        {
+            RefreshHandleMaterial(previous);
+        }
+        if (SelectedHandle != null)
+        {
+            RefreshHandleMaterial(SelectedHandle);
+        }
+    }
+
+    public void ClearGeoContext()
+    {
+        ResolveDependencies();
+        CancelActiveRequest();
+
+        currentDataset = null;
+        SelectedHandle = null;
+        IsGeoActive = false;
+        CurrentLabel = "";
+        LastSummary = null;
+        overridesById.Clear();
+
+        ClearSceneVisuals();
+
+        if (societyController != null)
+        {
+            societyController.SetManualPresetVisible(true);
+        }
+
+        Physics.SyncTransforms();
+        EmitStatus("Real-world surroundings cleared.");
+        OnContextLoaded?.Invoke(null);
+    }
+
+    public void ReapplyPlotClipping()
+    {
+        if (!IsGeoActive || currentDataset == null) return;
+        RebuildDatasetGeometry(rebuildGround: false);
+    }
+
+    public List<InteriorPrototype.OsmBuildingOverride> ExportOverrides()
+    {
+        var list = new List<InteriorPrototype.OsmBuildingOverride>(overridesById.Count);
+        foreach (var kv in overridesById)
+        {
+            if (kv.Value == null) continue;
+            list.Add(new InteriorPrototype.OsmBuildingOverride
+            {
+                osmId = kv.Value.osmId,
+                floors = kv.Value.floors,
+                hidden = kv.Value.hidden
+            });
+        }
+        return list;
+    }
+
+    public void ImportOverrides(List<InteriorPrototype.OsmBuildingOverride> list)
+    {
+        overridesById.Clear();
+        if (list != null)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                var ov = list[i];
+                if (ov == null || ov.osmId == 0) continue;
+                overridesById[ov.osmId] = new InteriorPrototype.OsmBuildingOverride
+                {
+                    osmId = ov.osmId,
+                    floors = Mathf.Clamp(ov.floors, MinOverrideFloors, MaxOverrideFloors),
+                    hidden = ov.hidden
+                };
+            }
+        }
+
+        if (IsGeoActive)
+        {
+            foreach (var kv in overridesById)
+            {
+                if (handlesById.TryGetValue(kv.Key, out OsmBuildingHandle handle) && handle != null)
+                {
+                    ApplyOverrideToHandle(handle, kv.Value);
+                }
+            }
+            Physics.SyncTransforms();
+            OnOverridesChanged?.Invoke();
+        }
+    }
+
+    public bool TryGetBuildingHandle(long osmId, out OsmBuildingHandle handle)
+    {
+        return handlesById.TryGetValue(osmId, out handle) && handle != null;
+    }
+
+    IEnumerator FetchLocationCoroutine(double lat, double lon, float radiusMeters, string label, bool forceRefresh)
+    {
+        OsmContextDataset fetched = null;
+        string error = null;
+
+        yield return OsmDataClient.FetchOsmContext(
+            lat,
+            lon,
+            radiusMeters,
+            forceRefresh,
+            ds => fetched = ds,
+            err => error = err);
+
+        activeRequest = null;
+
+        if (fetched == null)
+        {
+            EmitStatus(string.IsNullOrEmpty(error) ? "Failed to fetch OSM surroundings." : error);
+            yield break;
+        }
+
+        ApplyDataset(fetched, label, useOfflineClayFallbackWhenOffline: false);
+    }
+
+    IEnumerator SearchAndLoadCoroutine(string query, float radiusMeters)
+    {
+        List<NominatimPlace> results = null;
+        string error = null;
+
+        yield return OsmDataClient.SearchPlace(
+            query,
+            list => results = list,
+            err => error = err);
+
+        activeRequest = null;
+
+        if (results == null || results.Count == 0)
+        {
+            EmitStatus(string.IsNullOrEmpty(error) ? $"No place found for \"{query}\"." : error);
+            yield break;
+        }
+
+        NominatimPlace best = results[0];
+        string shortLabel = ShortenPlaceLabel(best.displayName, query);
+        LoadLocation(best.lat, best.lon, radiusMeters, shortLabel, false);
+    }
+
+    void ApplyDataset(OsmContextDataset dataset, string label, bool useOfflineClayFallbackWhenOffline)
+    {
+        EnsureGeoContextRoot();
+        EnsureSunSubscription();
+
+        currentDataset = dataset;
+        CurrentLat = dataset.originLat;
+        CurrentLon = dataset.originLon;
+        CurrentRadiusMeters = dataset.radiusMeters;
+        CurrentLabel = string.IsNullOrWhiteSpace(label) ? dataset.sourceLabel : label.Trim();
+        IsGeoActive = true;
+
+        if (societyController != null)
+        {
+            societyController.SetManualPresetVisible(false);
+        }
+
+        // Calibrate real solar position first so NorthOffsetDegrees and sun direction are current
+        if (sunlightController != null)
+        {
+            float tz = GeoMath.EstimateTimezoneOffsetHours(CurrentLat, CurrentLon);
+            sunlightController.SetLocation((float)CurrentLat, (float)CurrentLon, tz, CurrentLabel);
+        }
+
+        SyncNorthRotation(reapplyClippingIfChanged: false);
+        RebuildDatasetGeometry(rebuildGround: true, offlineSample: useOfflineClayFallbackWhenOffline);
+
+        string latDir = CurrentLat >= 0 ? "N" : "S";
+        string cacheTag = dataset.fromCache ? " · Cached" : "";
+        string status = $"Loaded {LastSummary.buildingCount} buildings, {LastSummary.parkCount} parks ({CurrentRadiusMeters:F0}m{cacheTag}) · Sun calibrated to {CurrentLabel} ({Math.Abs(CurrentLat):F2}°{latDir})";
+        EmitStatus(status);
+        OnContextLoaded?.Invoke(LastSummary);
+    }
+
+    void RebuildDatasetGeometry(bool rebuildGround, bool offlineSample = false)
+    {
+        if (currentDataset == null) return;
+
+        EnsureGeoContextRoot();
+
+        long selectedId = SelectedHandle != null ? SelectedHandle.osmId : 0L;
+        SelectedHandle = null;
+
+        ClearGeometryChildren();
+
+        Rect plotRect = ComputeOriginPlotRect();
+        float northDeg = sunlightController != null ? sunlightController.NorthOffsetDegrees : 0f;
+        Quaternion northRot = Quaternion.Euler(0f, -northDeg, 0f);
+
+        int builtBuildings = 0;
+        int clippedBuildings = 0;
+        var rotatedScratch = new List<Vector2>(32);
+
+        if (currentDataset.buildings != null)
+        {
+            for (int i = 0; i < currentDataset.buildings.Count; i++)
+            {
+                OsmBuilding b = currentDataset.buildings[i];
+                if (b == null || b.footprintXZ == null || b.footprintXZ.Count < 3)
+                    continue;
+
+                // Transform footprint into active-unit local space before origin-plot overlap test
+                rotatedScratch.Clear();
+                for (int p = 0; p < b.footprintXZ.Count; p++)
+                {
+                    Vector2 pt = b.footprintXZ[p];
+                    Vector3 r = northRot * new Vector3(pt.x, 0f, pt.y);
+                    rotatedScratch.Add(new Vector2(r.x, r.z));
+                }
+
+                if (GeoMath.PolygonOverlapsRect(rotatedScratch, plotRect))
+                {
+                    clippedBuildings++;
+                    continue;
+                }
+
+                OsmBuildingHandle handle = BuildOsmBuilding(b);
+                if (handle == null) continue;
+
+                if (overridesById.TryGetValue(b.osmId, out var ov) && ov != null)
+                {
+                    ApplyOverrideToHandle(handle, ov);
+                }
+
+                handlesById[b.osmId] = handle;
+                builtBuildings++;
+
+                if (selectedId != 0L && b.osmId == selectedId && handle.gameObject.activeSelf)
+                {
+                    SelectedHandle = handle;
+                    RefreshHandleMaterial(handle);
+                }
+            }
+        }
+
+        int parkCount = 0;
+        int waterCount = 0;
+        if (currentDataset.areas != null)
+        {
+            for (int i = 0; i < currentDataset.areas.Count; i++)
+            {
+                OsmArea area = currentDataset.areas[i];
+                if (area == null || area.polygonXZ == null || area.polygonXZ.Count < 3)
+                    continue;
+
+                if (string.Equals(area.kind, "Water", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (BuildAreaVisual(area, WaterElevationY, WaterColor, 0.35f, scatterTrees: false))
+                    {
+                        waterCount++;
+                    }
+                }
+                else
+                {
+                    if (BuildAreaVisual(area, ParkElevationY, ParkColor, 0.08f, scatterTrees: true))
+                    {
+                        parkCount++;
+                    }
+                }
+            }
+        }
+
+        int roadCount = 0;
+        if (currentDataset.roads != null)
+        {
+            for (int i = 0; i < currentDataset.roads.Count; i++)
+            {
+                OsmRoad road = currentDataset.roads[i];
+                if (road == null || road.pointsXZ == null || road.pointsXZ.Count < 2)
+                    continue;
+
+                if (BuildRoadVisual(road))
+                {
+                    roadCount++;
+                }
+            }
+        }
+
+        UpdateRoadVisibility();
+
+        if (rebuildGround)
+        {
+            RebuildGroundTiles(offlineSample);
+        }
+
+        LastSummary = new GeoContextSummary
+        {
+            buildingCount = builtBuildings,
+            clippedCount = clippedBuildings,
+            parkCount = parkCount,
+            waterCount = waterCount,
+            roadCount = roadCount,
+            label = CurrentLabel,
+            lat = CurrentLat,
+            lon = CurrentLon,
+            radiusMeters = CurrentRadiusMeters,
+            fromCache = currentDataset.fromCache
+        };
+
+        Physics.SyncTransforms();
+    }
+
+    OsmBuildingHandle BuildOsmBuilding(OsmBuilding data)
+    {
+        int floors = Mathf.Clamp(data.estimatedFloors, MinOverrideFloors, MaxOverrideFloors);
+        float height = data.taggedHeightMeters.HasValue && data.taggedHeightMeters.Value > 1.5f
+            ? data.taggedHeightMeters.Value
+            : floors * DefaultFloorHeightMeters;
+
+        Mesh mesh = PolygonExtruder.BuildExtrudedPrism(data.footprintXZ, height, 0f);
+        if (mesh == null) return null;
+        ownedMeshes.Add(mesh);
+
+        string displayName = FormatBuildingDisplayName(data.name, data.osmId, floors);
+        var go = new GameObject(displayName);
+        go.layer = ObstructionLayer;
+        go.transform.SetParent(buildingsRoot, false);
+
+        var mf = go.AddComponent<MeshFilter>();
+        mf.sharedMesh = mesh;
+
+        var mr = go.AddComponent<MeshRenderer>();
+        mr.shadowCastingMode = ShadowCastingMode.On;
+        mr.receiveShadows = true;
+
+        var mc = go.AddComponent<MeshCollider>();
+        mc.convex = false;
+        mc.sharedMesh = mesh;
+
+        var handle = go.AddComponent<OsmBuildingHandle>();
+        handle.osmId = data.osmId;
+        handle.baseName = data.name;
+        handle.displayName = displayName;
+        handle.floors = floors;
+        handle.isHeightEstimated = data.isHeightEstimated;
+        handle.isOverridden = false;
+        handle.footprintXZ = new List<Vector2>(data.footprintXZ);
+        handle.meshFilter = mf;
+        handle.meshCollider = mc;
+        handle.meshRenderer = mr;
+
+        RefreshHandleMaterial(handle);
+        return handle;
+    }
+
+    void ApplyOverrideToHandle(OsmBuildingHandle handle, InteriorPrototype.OsmBuildingOverride ov)
+    {
+        if (handle == null || ov == null) return;
+
+        int clampedFloors = Mathf.Clamp(ov.floors, MinOverrideFloors, MaxOverrideFloors);
+        bool floorsChanged = handle.floors != clampedFloors;
+
+        handle.floors = clampedFloors;
+        handle.isOverridden = true;
+        handle.displayName = FormatBuildingDisplayName(handle.baseName, handle.osmId, clampedFloors);
+        handle.gameObject.name = handle.displayName;
+
+        if (floorsChanged && handle.footprintXZ != null && handle.footprintXZ.Count >= 3)
+        {
+            float newHeight = clampedFloors * DefaultFloorHeightMeters;
+            Mesh newMesh = PolygonExtruder.BuildExtrudedPrism(handle.footprintXZ, newHeight, 0f);
+            if (newMesh != null)
+            {
+                Mesh oldMesh = handle.meshFilter != null ? handle.meshFilter.sharedMesh : null;
+                if (handle.meshFilter != null) handle.meshFilter.sharedMesh = newMesh;
+                if (handle.meshCollider != null)
+                {
+                    handle.meshCollider.sharedMesh = null;
+                    handle.meshCollider.sharedMesh = newMesh;
+                }
+                ownedMeshes.Add(newMesh);
+                if (oldMesh != null)
+                {
+                    ownedMeshes.Remove(oldMesh);
+                    SafeDestroy(oldMesh);
+                }
+            }
+        }
+
+        handle.gameObject.SetActive(!ov.hidden);
+        RefreshHandleMaterial(handle);
+    }
+
+    void RefreshHandleMaterial(OsmBuildingHandle handle)
+    {
+        if (handle == null || handle.meshRenderer == null) return;
+
+        if (handle == SelectedHandle || handle.isOverridden)
+        {
+            handle.meshRenderer.sharedMaterial = GetSharedMaterial(OverrideBuildingColor, 0.16f);
+        }
+        else if (handle.isHeightEstimated)
+        {
+            handle.meshRenderer.sharedMaterial = GetSharedMaterial(EstimatedBuildingColor, 0.10f);
+        }
+        else
+        {
+            handle.meshRenderer.sharedMaterial = GetSharedMaterial(TaggedBuildingColor, 0.12f);
+        }
+    }
+
+    bool BuildAreaVisual(OsmArea area, float yOffset, Color color, float smoothness, bool scatterTrees)
+    {
+        Mesh mesh = PolygonExtruder.BuildFlatAreaMesh(area.polygonXZ, yOffset);
+        if (mesh == null) return false;
+        ownedMeshes.Add(mesh);
+
+        string goName = !string.IsNullOrWhiteSpace(area.name)
+            ? area.name
+            : $"{area.kind}_{area.osmId}";
+
+        var go = new GameObject(goName);
+        go.transform.SetParent(areasRoot, false);
+
+        var mf = go.AddComponent<MeshFilter>();
+        mf.sharedMesh = mesh;
+
+        var mr = go.AddComponent<MeshRenderer>();
+        mr.sharedMaterial = GetSharedMaterial(color, smoothness);
+        mr.shadowCastingMode = ShadowCastingMode.Off;
+        mr.receiveShadows = true;
+
+        if (scatterTrees)
+        {
+            ScatterTreesInPark(go.transform, area.polygonXZ, area.osmId, yOffset);
+        }
+
+        return true;
+    }
+
+    void ScatterTreesInPark(Transform parkParent, List<Vector2> poly, long seedId, float baseY)
+    {
+        float areaSqm = GeoMath.PolygonArea(poly);
+        if (areaSqm < 40f) return;
+
+        int targetTrees = Mathf.Clamp(Mathf.RoundToInt(areaSqm / 120f), MinParkTrees, MaxParkTrees);
+
+        float minX = float.MaxValue, maxX = float.MinValue;
+        float minZ = float.MaxValue, maxZ = float.MinValue;
+        for (int i = 0; i < poly.Count; i++)
+        {
+            Vector2 p = poly[i];
+            if (p.x < minX) minX = p.x;
+            if (p.x > maxX) maxX = p.x;
+            if (p.y < minZ) minZ = p.y;
+            if (p.y > maxZ) maxZ = p.y;
+        }
+
+        float spanX = maxX - minX;
+        float spanZ = maxZ - minZ;
+        if (spanX < 2f || spanZ < 2f) return;
+
+        Material trunkMat = GetSharedMaterial(TrunkColor, 0.08f);
+        Material crownMatA = GetSharedMaterial(CrownColorA, 0.10f);
+        Material crownMatB = GetSharedMaterial(CrownColorB, 0.10f);
+
+        uint rng = (uint)(seedId ^ (seedId >> 32) ^ 0x9E3779B9L);
+        if (rng == 0u) rng = 1u;
+
+        int placed = 0;
+        int attempts = 0;
+        int maxAttempts = targetTrees * 8;
+        var placedPositions = new List<Vector2>(targetTrees);
+        const float minTreeSpacingSq = 12.25f; // 3.5m spacing
+
+        while (placed < targetTrees && attempts < maxAttempts)
+        {
+            attempts++;
+            float x = minX + NextFloat01(ref rng) * spanX;
+            float z = minZ + NextFloat01(ref rng) * spanZ;
+            Vector2 candidate = new Vector2(x, z);
+
+            if (!GeoMath.PointInPolygon(candidate, poly)) continue;
+
+            bool tooClose = false;
+            for (int k = 0; k < placedPositions.Count; k++)
+            {
+                if ((placedPositions[k] - candidate).sqrMagnitude < minTreeSpacingSq)
+                {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (tooClose) continue;
+
+            placedPositions.Add(candidate);
+            placed++;
+
+            float trunkH = Mathf.Lerp(2.0f, 3.2f, NextFloat01(ref rng));
+            float trunkD = Mathf.Lerp(0.30f, 0.44f, NextFloat01(ref rng));
+            float crownD = Mathf.Lerp(2.4f, 3.8f, NextFloat01(ref rng));
+
+            var trunk = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            trunk.name = "ParkTreeTrunk_" + placed;
+            trunk.transform.SetParent(parkParent, false);
+            trunk.transform.localPosition = new Vector3(x, baseY + trunkH * 0.5f, z);
+            trunk.transform.localScale = new Vector3(trunkD, trunkH * 0.5f, trunkD);
+            RemoveCollider(trunk);
+            ConfigureRenderer(trunk, trunkMat, ShadowCastingMode.On, true);
+
+            var crown = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            crown.name = "ParkTreeCrown_" + placed;
+            crown.transform.SetParent(parkParent, false);
+            crown.transform.localPosition = new Vector3(x, baseY + trunkH + crownD * 0.36f, z);
+            crown.transform.localScale = new Vector3(crownD, crownD * 0.85f, crownD);
+            RemoveCollider(crown);
+            ConfigureRenderer(crown, (placed % 2 == 0) ? crownMatA : crownMatB, ShadowCastingMode.On, true);
+        }
+    }
+
+    bool BuildRoadVisual(OsmRoad road)
+    {
+        float width = Mathf.Clamp(road.widthMeters > 0.5f ? road.widthMeters : 5.5f, 1.5f, 16f);
+        Mesh mesh = PolygonExtruder.BuildRoadRibbonMesh(road.pointsXZ, width, RoadElevationY);
+        if (mesh == null) return false;
+        ownedMeshes.Add(mesh);
+
+        var go = new GameObject($"Road_{road.highwayType}_{road.osmId}");
+        go.transform.SetParent(roadsRoot, false);
+
+        var mf = go.AddComponent<MeshFilter>();
+        mf.sharedMesh = mesh;
+
+        var mr = go.AddComponent<MeshRenderer>();
+        mr.sharedMaterial = GetSharedMaterial(RoadColor, 0.08f);
+        mr.shadowCastingMode = ShadowCastingMode.Off;
+        mr.receiveShadows = true;
+        return true;
+    }
+
+    void UpdateRoadVisibility()
+    {
+        if (roadsRoot == null) return;
+        bool showRoads = !string.Equals(CurrentMapStyle, MapTileGroundBuilder.StyleSatellite, StringComparison.OrdinalIgnoreCase);
+        roadsRoot.gameObject.SetActive(showRoads);
+    }
+
+    void RebuildGroundTiles(bool offlineSample = false)
+    {
+        if (groundBuilder == null || geoContextRoot == null) return;
+
+        string styleToBuild = offlineSample && Application.internetReachability == NetworkReachability.NotReachable
+            ? MapTileGroundBuilder.StyleClayOnly
+            : CurrentMapStyle;
+
+        groundBuilder.BuildGround(geoContextRoot, CurrentLat, CurrentLon, CurrentRadiusMeters, styleToBuild);
+    }
+
+    Rect ComputeOriginPlotRect()
+    {
+        float clearance = Mathf.Max(0f, PlotClearanceMeters);
+        if (app == null)
+        {
+            return new Rect(-4f - clearance, -3f - clearance, 8f + clearance * 2f, 6f + clearance * 2f);
+        }
+
+        FloorPlanEditor.Plan plan = app.GetActivePlan();
+        if (plan != null)
+        {
+            bool hasBounds = false;
+            float minX = float.MaxValue, maxX = float.MinValue;
+            float minZ = float.MaxValue, maxZ = float.MinValue;
+
+            if (plan.floorAreas != null)
+            {
+                for (int i = 0; i < plan.floorAreas.Count; i++)
+                {
+                    var fa = plan.floorAreas[i];
+                    if (fa == null) continue;
+                    minX = Mathf.Min(minX, fa.rect.xMin);
+                    maxX = Mathf.Max(maxX, fa.rect.xMax);
+                    minZ = Mathf.Min(minZ, fa.rect.yMin);
+                    maxZ = Mathf.Max(maxZ, fa.rect.yMax);
+                    hasBounds = true;
+                }
+            }
+
+            if (plan.walls != null)
+            {
+                for (int i = 0; i < plan.walls.Count; i++)
+                {
+                    var w = plan.walls[i];
+                    if (w == null) continue;
+                    minX = Mathf.Min(minX, Mathf.Min(w.a.x, w.b.x));
+                    maxX = Mathf.Max(maxX, Mathf.Max(w.a.x, w.b.x));
+                    minZ = Mathf.Min(minZ, Mathf.Min(w.a.y, w.b.y));
+                    maxZ = Mathf.Max(maxZ, Mathf.Max(w.a.y, w.b.y));
+                    hasBounds = true;
+                }
+            }
+
+            if (hasBounds)
+            {
+                return new Rect(
+                    minX - clearance,
+                    minZ - clearance,
+                    (maxX - minX) + clearance * 2f,
+                    (maxZ - minZ) + clearance * 2f);
+            }
+        }
+
+        float roomW = Mathf.Max(2f, app.GetRoomWidth());
+        float roomD = Mathf.Max(2f, app.GetRoomDepth());
+        return new Rect(
+            -roomW * 0.5f - clearance,
+            -roomD * 0.5f - clearance,
+            roomW + clearance * 2f,
+            roomD + clearance * 2f);
+    }
+
+    void ResolveDependencies()
+    {
+        if (app == null) app = GetComponent<InteriorPrototype>();
+        if (sunlightController == null) sunlightController = GetComponent<SunlightController>();
+        if (societyController == null) societyController = GetComponent<SocietyLayoutController>();
+        if (groundBuilder == null)
+        {
+            groundBuilder = GetComponent<MapTileGroundBuilder>();
+            if (groundBuilder == null)
+            {
+                groundBuilder = gameObject.AddComponent<MapTileGroundBuilder>();
+            }
+        }
+    }
+
+    void EnsureGeoContextRoot()
+    {
+        ResolveDependencies();
+        Transform parent = societyController != null ? societyController.GroundAnchor : transform;
+
+        if (geoContextRoot == null)
+        {
+            var rootGo = new GameObject("GeoContextRoot");
+            rootGo.transform.SetParent(parent, false);
+            geoContextRoot = rootGo.transform;
+
+            buildingsRoot = CreateChildContainer("GeoBuildings", geoContextRoot);
+            areasRoot = CreateChildContainer("GeoAreas", geoContextRoot);
+            roadsRoot = CreateChildContainer("GeoRoads", geoContextRoot);
+        }
+        else if (geoContextRoot.parent != parent)
+        {
+            geoContextRoot.SetParent(parent, false);
+        }
+    }
+
+    static Transform CreateChildContainer(string name, Transform parent)
+    {
+        var go = new GameObject(name);
+        go.transform.SetParent(parent, false);
+        return go.transform;
+    }
+
+    void EnsureSunSubscription()
+    {
+        if (subscribedToSun || sunlightController == null) return;
+        sunlightController.OnSunUpdated += HandleSunUpdated;
+        subscribedToSun = true;
+    }
+
+    void UnsubscribeSun()
+    {
+        if (!subscribedToSun) return;
+        if (sunlightController != null)
+        {
+            sunlightController.OnSunUpdated -= HandleSunUpdated;
+        }
+        subscribedToSun = false;
+    }
+
+    void HandleSunUpdated(SolarMath.SolarResult _)
+    {
+        SyncNorthRotation(reapplyClippingIfChanged: true);
+    }
+
+    void SyncNorthRotation(bool reapplyClippingIfChanged)
+    {
+        if (geoContextRoot == null || sunlightController == null) return;
+
+        float northDeg = sunlightController.NorthOffsetDegrees;
+        if (float.IsFinite(lastAppliedNorthDeg) && Mathf.Approximately(lastAppliedNorthDeg, northDeg))
+        {
+            return;
+        }
+
+        lastAppliedNorthDeg = northDeg;
+        geoContextRoot.localRotation = Quaternion.Euler(0f, -northDeg, 0f);
+        Physics.SyncTransforms();
+
+        if (reapplyClippingIfChanged && IsGeoActive && currentDataset != null)
+        {
+            ReapplyPlotClipping();
+        }
+    }
+
+    void CancelActiveRequest()
+    {
+        if (activeRequest != null)
+        {
+            StopCoroutine(activeRequest);
+            activeRequest = null;
+        }
+    }
+
+    void ClearSceneVisuals()
+    {
+        ClearGeometryChildren();
+        if (groundBuilder != null)
+        {
+            groundBuilder.ClearGround();
+        }
+    }
+
+    void ClearGeometryChildren()
+    {
+        handlesById.Clear();
+
+        DestroyChildren(buildingsRoot);
+        DestroyChildren(areasRoot);
+        DestroyChildren(roadsRoot);
+
+        for (int i = 0; i < ownedMeshes.Count; i++)
+        {
+            SafeDestroy(ownedMeshes[i]);
+        }
+        ownedMeshes.Clear();
+    }
+
+    static void DestroyChildren(Transform parent)
+    {
+        if (parent == null) return;
+        for (int i = parent.childCount - 1; i >= 0; i--)
+        {
+            Transform child = parent.GetChild(i);
+            child.gameObject.SetActive(false);
+            child.SetParent(null);
+            SafeDestroy(child.gameObject);
+        }
+    }
+
+    void EmitStatus(string status)
+    {
+        LastStatus = status ?? "";
+        OnStatusChanged?.Invoke(LastStatus);
+    }
+
+    Material GetSharedMaterial(Color color, float smoothness)
+    {
+        Color32 c32 = color;
+        int smoothByte = Mathf.Clamp(Mathf.RoundToInt(smoothness * 255f), 0, 255);
+        long key = ((long)c32.r << 32) | ((long)c32.g << 24) | ((long)c32.b << 16) | ((long)c32.a << 8) | (long)smoothByte;
+
+        if (materialCache.TryGetValue(key, out Material cached) && cached != null)
+        {
+            return cached;
+        }
+
+        Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+        if (shader == null) shader = Shader.Find("Standard");
+
+        var mat = new Material(shader)
+        {
+            enableInstancing = true
+        };
+        if (mat.HasProperty(BaseColorId)) mat.SetColor(BaseColorId, color);
+        mat.color = color;
+        if (mat.HasProperty(SmoothnessId)) mat.SetFloat(SmoothnessId, smoothness);
+        if (mat.HasProperty(MetallicId)) mat.SetFloat(MetallicId, 0f);
+
+        materialCache[key] = mat;
+        return mat;
+    }
+
+    static string FormatBuildingDisplayName(string baseName, long osmId, int floors)
+    {
+        return !string.IsNullOrWhiteSpace(baseName)
+            ? $"{baseName.Trim()} ({floors}F)"
+            : $"OSM Building #{osmId} ({floors}F)";
+    }
+
+    static string NormalizeMapStyle(string style)
+    {
+        if (string.IsNullOrWhiteSpace(style)) return MapTileGroundBuilder.StyleCleanMap;
+        string trimmed = style.Trim();
+        if (string.Equals(trimmed, MapTileGroundBuilder.StyleSatellite, StringComparison.OrdinalIgnoreCase))
+            return MapTileGroundBuilder.StyleSatellite;
+        if (string.Equals(trimmed, MapTileGroundBuilder.StyleClayOnly, StringComparison.OrdinalIgnoreCase))
+            return MapTileGroundBuilder.StyleClayOnly;
+        return MapTileGroundBuilder.StyleCleanMap;
+    }
+
+    public static bool IsOfflineSampleName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        string s = name.Trim();
+        return string.Equals(s, "PuneBaner", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(s, "BengaluruWhitefield", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(s, "sample_pune_baner", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(s, "sample_bengaluru_whitefield", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static string NormalizeSampleLabel(string sampleName, string fallback)
+    {
+        if (string.Equals(sampleName?.Trim(), "PuneBaner", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(sampleName?.Trim(), "sample_pune_baner", StringComparison.OrdinalIgnoreCase))
+            return "PuneBaner";
+        if (string.Equals(sampleName?.Trim(), "BengaluruWhitefield", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(sampleName?.Trim(), "sample_bengaluru_whitefield", StringComparison.OrdinalIgnoreCase))
+            return "BengaluruWhitefield";
+        return string.IsNullOrWhiteSpace(fallback) ? "OfflineSample" : fallback;
+    }
+
+    static string ShortenPlaceLabel(string displayName, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(displayName)) return fallback;
+        int comma = displayName.IndexOf(',');
+        if (comma > 0 && comma <= 40) return displayName.Substring(0, comma).Trim();
+        return displayName.Length > 36 ? displayName.Substring(0, 36).Trim() : displayName.Trim();
+    }
+
+    static void ConfigureRenderer(GameObject go, Material mat, ShadowCastingMode shadowMode, bool receiveShadows)
+    {
+        var r = go.GetComponent<Renderer>();
+        if (r == null) return;
+        r.sharedMaterial = mat;
+        r.shadowCastingMode = shadowMode;
+        r.receiveShadows = receiveShadows;
+    }
+
+    static void RemoveCollider(GameObject go)
+    {
+        var col = go.GetComponent<Collider>();
+        if (col != null) SafeDestroy(col);
+    }
+
+    static void SafeDestroy(UnityEngine.Object obj)
+    {
+        if (obj == null) return;
+        if (Application.isPlaying) Destroy(obj);
+        else DestroyImmediate(obj);
+    }
+
+    static float NextFloat01(ref uint state)
+    {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return (state & 0x00FFFFFFu) / 16777216f;
+    }
+
+    static Color Hex(byte r, byte g, byte b)
+    {
+        return new Color(r / 255f, g / 255f, b / 255f, 1f);
+    }
+}
+
+```
+
+---
+
+## 21. Assets/Editor/Phase4VerifyTools.cs
+```csharp
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+using Debug = UnityEngine.Debug;
+
+public static class Phase4VerifyTools
+{
+    public const int SummerSolsticeDay = 172; // Jun 21
+    public const int WinterSolsticeDay = 355; // Dec 21
+    public const double PuneBanerLat = 18.5590;
+    public const double PuneBanerLon = 73.7868;
+    public const double BengaluruWhitefieldLat = 12.9698;
+    public const double BengaluruWhitefieldLon = 77.7500;
+    public const long PuneNearEstimatedBuildingId = 401008L;
+    public const long PuneSunPathEstimatedBuildingId = 401017L;
+
+    [MenuItem("Tools/Phase 4/Verify 250m Geo Surroundings")]
+    public static void Verify250mGeoSurroundings()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("=== Phase 4 Verification ===");
+        sb.AppendLine(RunGeoMathUnitTests());
+        sb.AppendLine(RunPolygonExtruderUnitTests());
+        sb.AppendLine(RunDiskCachePathCheck());
+
+        if (!Application.isPlaying)
+        {
+            sb.AppendLine("Enter Play Mode to run live Phase 4 Offline Sample, Click-to-Edit, North Alignment, High-Floor Walkthrough, and Save/Load checks.");
+            Debug.Log(sb.ToString());
+            return;
+        }
+
+        sb.AppendLine(RunAllPlayModeChecks());
+        Debug.Log(sb.ToString());
+    }
+
+    public static string RunAllPlayModeChecks()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine(RunGeoMathUnitTests());
+        sb.AppendLine(RunPolygonExtruderUnitTests());
+        sb.AppendLine(RunOfflineSampleCheck());
+        sb.AppendLine(RunClickToEditOverrideCheck());
+        sb.AppendLine(RunNorthAlignmentCheck());
+        sb.AppendLine(RunHighFloorWalkthroughGeoCheck());
+        sb.AppendLine(RunSaveLoadAndCompatCheck());
+        sb.AppendLine(RunDiskCachePathCheck());
+        return sb.ToString();
+    }
+
+    public static string RunGeoMathUnitTests()
+    {
+        var errors = new List<string>();
+
+        // 1. Raw coordinates (comma and space separated)
+        if (!GeoMath.TryParseLocationInput("18.5590, 73.7868", out double lat1, out double lon1) ||
+            Math.Abs(lat1 - 18.5590) > 1e-4 || Math.Abs(lon1 - 73.7868) > 1e-4)
+            errors.Add($"Raw comma coords parse failed: got ({lat1}, {lon1}).");
+
+        if (!GeoMath.TryParseLocationInput("12.9698 77.7500", out double lat1b, out double lon1b) ||
+            Math.Abs(lat1b - 12.9698) > 1e-4 || Math.Abs(lon1b - 77.7500) > 1e-4)
+            errors.Add($"Raw space coords parse failed: got ({lat1b}, {lon1b}).");
+
+        // 2. Google Maps @lat,lon URL
+        if (!GeoMath.TryParseLocationInput("https://www.google.com/maps/@18.559,73.786,17z", out double lat2, out double lon2) ||
+            Math.Abs(lat2 - 18.559) > 1e-4 || Math.Abs(lon2 - 73.786) > 1e-4)
+            errors.Add($"@lat,lon URL parse failed: got ({lat2}, {lon2}).");
+
+        // 3. ?q=lat,lon URL
+        if (!GeoMath.TryParseLocationInput("https://maps.google.com/?q=12.9698,77.7500", out double lat3, out double lon3) ||
+            Math.Abs(lat3 - 12.9698) > 1e-4 || Math.Abs(lon3 - 77.7500) > 1e-4)
+            errors.Add($"?q=lat,lon URL parse failed: got ({lat3}, {lon3}).");
+
+        // 4. !3d<lat>!4d<lon> URL
+        string bangUrl = "https://www.google.com/maps/place/Baner/@18.5600,73.7900,17z/data=!3m1!4b1!4m6!3m5!1s0x0!8m2!3d18.5590!4d73.7868";
+        if (!GeoMath.TryParseLocationInput(bangUrl, out double lat4, out double lon4) ||
+            Math.Abs(lat4 - 18.5590) > 1e-4 || Math.Abs(lon4 - 73.7868) > 1e-4)
+            errors.Add($"!3d!4d URL parse failed: got ({lat4}, {lon4}).");
+
+        // 5. Out-of-range rejection
+        if (GeoMath.TryParseLocationInput("95.0, 73.7868", out _, out _))
+            errors.Add("Out-of-range lat=95 should fail TryParseLocationInput.");
+
+        // 6. Round-trip LatLonToLocalXZ <-> LocalXZToLatLon at 250m (< 0.5m error)
+        Vector2[] testOffsets =
+        {
+            new Vector2(250f, 0f),
+            new Vector2(0f, 250f),
+            new Vector2(176.78f, 176.78f),
+            new Vector2(-176.78f, -176.78f)
+        };
+        float maxErr = 0f;
+        for (int i = 0; i < testOffsets.Length; i++)
+        {
+            Vector2 orig = testOffsets[i];
+            var (rtLat, rtLon) = GeoMath.LocalXZToLatLon(orig, PuneBanerLat, PuneBanerLon);
+            Vector2 back = GeoMath.LatLonToLocalXZ(rtLat, rtLon, PuneBanerLat, PuneBanerLon);
+            float distErr = Vector2.Distance(orig, back);
+            if (distErr > maxErr) maxErr = distErr;
+            if (distErr >= 0.5f)
+                errors.Add($"Round-trip error at {orig} = {distErr:F4}m (>= 0.5m).");
+        }
+
+        // 7. Timezone helper sanity
+        float tzPune = GeoMath.EstimateTimezoneOffsetHours(PuneBanerLat, PuneBanerLon);
+        if (Mathf.Abs(tzPune - 5.5f) > 0.01f)
+            errors.Add($"Expected India TZ 5.5f, got {tzPune:F2}f.");
+
+        if (errors.Count > 0)
+            return "FAIL [GeoMath]: " + string.Join("; ", errors);
+
+        return $"PASS [GeoMath]: Parsed raw/@lat,lon/?q=/!3d!4d URLs, rejected invalid lat, 250m round-trip maxErr={maxErr:F5}m (<0.5m), India TZ={tzPune:F1}h.";
+    }
+
+    public static string RunPolygonExtruderUnitTests()
+    {
+        var errors = new List<string>();
+
+        // Concave L-shaped polygon (6 vertices)
+        var lShape = new List<Vector2>
+        {
+            new Vector2(0f, 0f),
+            new Vector2(20f, 0f),
+            new Vector2(20f, 8f),
+            new Vector2(8f, 8f),
+            new Vector2(8f, 20f),
+            new Vector2(0f, 20f)
+        };
+
+        var cleaned = PolygonExtruder.CleanPolygon(lShape);
+        if (cleaned.Count != 6)
+            errors.Add($"CleanPolygon on L-shape expected 6 pts, got {cleaned.Count}.");
+
+        int[] tris = PolygonExtruder.Triangulate(cleaned);
+        int expectedTriCount = cleaned.Count - 2; // 4
+        if (tris == null || tris.Length != expectedTriCount * 3)
+            errors.Add($"Triangulate expected {expectedTriCount * 3} indices ({expectedTriCount} tris), got {(tris == null ? 0 : tris.Length)}.");
+
+        Mesh prism = PolygonExtruder.BuildExtrudedPrism(cleaned, 30f, 0f);
+        try
+        {
+            if (prism == null || prism.vertexCount == 0 || prism.triangles.Length == 0)
+            {
+                errors.Add("BuildExtrudedPrism returned empty mesh.");
+            }
+            else
+            {
+                var verts = prism.vertices;
+                var norms = prism.normals;
+                var uvs = prism.uv;
+
+                int roofVertCount = 0;
+                for (int i = 0; i < verts.Length; i++)
+                {
+                    Vector3 v = verts[i];
+                    if (float.IsNaN(v.x) || float.IsNaN(v.y) || float.IsNaN(v.z))
+                    {
+                        errors.Add($"NaN vertex at index {i}.");
+                        break;
+                    }
+                    if (i < norms.Length)
+                    {
+                        Vector3 n = norms[i];
+                        if (float.IsNaN(n.x) || float.IsNaN(n.y) || float.IsNaN(n.z))
+                        {
+                            errors.Add($"NaN normal at index {i}.");
+                            break;
+                        }
+                        if (Mathf.Abs(v.y - 30f) < 0.01f && n.y > 0.99f)
+                            roofVertCount++;
+                    }
+                    if (i < uvs.Length)
+                    {
+                        Vector2 uv = uvs[i];
+                        if (float.IsNaN(uv.x) || float.IsNaN(uv.y))
+                        {
+                            errors.Add($"NaN UV at index {i}.");
+                            break;
+                        }
+                    }
+                }
+
+                if (roofVertCount < cleaned.Count)
+                    errors.Add($"Expected at least {cleaned.Count} upward roof normals at y=30, got {roofVertCount}.");
+            }
+        }
+        finally
+        {
+            if (prism != null) UnityEngine.Object.DestroyImmediate(prism);
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [PolygonExtruder]: " + string.Join("; ", errors);
+
+        return $"PASS [PolygonExtruder]: Concave L-shape (N=6) -> {expectedTriCount} tris ({tris.Length} indices), BuildExtrudedPrism 0 NaNs, upward roof normals verified.";
+    }
+
+    public static string RunOfflineSampleCheck()
+    {
+        if (!TryGetRuntime(out var app, out var sun, out var tower, out var society, out var geo, out _, out string err))
+            return "FAIL [OfflineSample]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+        string origStyle = geo.CurrentMapStyle;
+
+        try
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+
+            geo.SetMapGroundStyle(MapTileGroundBuilder.StyleClayOnly);
+            sun.ToggleAnimation(false);
+            sun.SetDayOfYear(SummerSolsticeDay);
+            sun.SetNorthOffset(0f);
+
+            tower.SetTowerConfig(35, 1, 3.0f); // Floor 2/35 so real OSM towers cast shadows on unit
+            society.SyncGroundElevation(tower.GroundElevationY);
+
+            // 1. PuneBaner
+            geo.LoadOfflineSample("PuneBaner");
+            Physics.SyncTransforms();
+
+            if (!geo.IsGeoActive || geo.LastSummary == null)
+            {
+                errors.Add("PuneBaner failed to activate GeoContextController.");
+            }
+            else
+            {
+                var s = geo.LastSummary;
+                if (s.buildingCount <= 10)
+                    errors.Add($"PuneBaner expected > 10 buildings, got {s.buildingCount}.");
+                if (s.parkCount < 1)
+                    errors.Add($"PuneBaner expected >= 1 park, got {s.parkCount}.");
+                if (s.clippedCount < 1)
+                    errors.Add($"PuneBaner expected >= 1 clipped origin-plot building, got {s.clippedCount}.");
+
+                if (geo.GeoContextRoot == null || society.GroundAnchor == null || geo.GeoContextRoot.parent != society.GroundAnchor)
+                    errors.Add("GeoContextRoot is not parented directly under SocietyLayoutController.GroundAnchor.");
+
+                // Verify zero built OSM buildings overlap active unit rect + clearance
+                Rect plotRect = ComputeActivePlotRect(app, geo.PlotClearanceMeters);
+                var handles = geo.GeoContextRoot != null
+                    ? geo.GeoContextRoot.GetComponentsInChildren<OsmBuildingHandle>(false)
+                    : Array.Empty<OsmBuildingHandle>();
+                for (int i = 0; i < handles.Length; i++)
+                {
+                    if (handles[i].footprintXZ != null && GeoMath.PolygonOverlapsRect(handles[i].footprintXZ, plotRect))
+                    {
+                        errors.Add($"OSM building #{handles[i].osmId} ({handles[i].displayName}) overlaps origin plot rect {plotRect}.");
+                        break;
+                    }
+                }
+
+                // Verify SunlightController calibrated to Pune Baner
+                var sunStatePune = sun.ExportState();
+                if (Mathf.Abs(sunStatePune.latitude - (float)PuneBanerLat) > 0.02f ||
+                    Mathf.Abs(sunStatePune.longitude - (float)PuneBanerLon) > 0.02f)
+                    errors.Add($"SunlightController not calibrated to PuneBaner: got ({sunStatePune.latitude:F4}, {sunStatePune.longitude:F4}).");
+
+                // Verify SunlightAuditUtility detects real OSM building shadow obstruction
+                var audit = SunlightAuditUtility.EvaluateActiveFloorSunlight(
+                    sun, app.GetActivePlan(), app.GetRoomWidth(), app.GetRoomDepth(),
+                    tower.ActiveFloorIndex, tower.TotalFloors, 30f);
+
+                if (audit == null || string.IsNullOrEmpty(audit.primaryBlockerName) ||
+                    string.Equals(audit.primaryBlockerName, "None", StringComparison.OrdinalIgnoreCase))
+                {
+                    errors.Add($"SunlightAuditUtility detected no OSM obstruction in PuneBaner (hours={audit?.totalDirectSunHours:F1}, blocker='{audit?.primaryBlockerName}').");
+                }
+
+                // 2. BengaluruWhitefield
+                geo.LoadOfflineSample("BengaluruWhitefield");
+                Physics.SyncTransforms();
+                var sb2 = geo.LastSummary;
+                if (sb2 == null || sb2.buildingCount <= 10 || sb2.parkCount < 1 || sb2.clippedCount < 1)
+                    errors.Add($"BengaluruWhitefield summary check failed (b={sb2?.buildingCount}, p={sb2?.parkCount}, clip={sb2?.clippedCount}).");
+
+                var sunStateBlr = sun.ExportState();
+                if (Mathf.Abs(sunStateBlr.latitude - (float)BengaluruWhitefieldLat) > 0.02f)
+                    errors.Add($"SunlightController not calibrated to BengaluruWhitefield: got lat={sunStateBlr.latitude:F4}.");
+
+                if (errors.Count == 0)
+                {
+                    return $"PASS [OfflineSample]: PuneBaner ({s.buildingCount} bldgs, {s.parkCount} parks, {s.clippedCount} clipped, sun=18.56N, audit='{audit.summaryText}'); BengaluruWhitefield ({sb2.buildingCount} bldgs, {sb2.parkCount} parks, {sb2.clippedCount} clipped, sun=12.97N).";
+                }
+            }
+        }
+        finally
+        {
+            geo.SetMapGroundStyle(origStyle);
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+
+        return "FAIL [OfflineSample]: " + string.Join("; ", errors);
+    }
+
+    public static string RunClickToEditOverrideCheck()
+    {
+        if (!TryGetRuntime(out var app, out var sun, out var tower, out var society, out var geo, out _, out string err))
+            return "FAIL [ClickToEdit]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+        string origStyle = geo.CurrentMapStyle;
+
+        try
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+
+            geo.SetMapGroundStyle(MapTileGroundBuilder.StyleClayOnly);
+            sun.ToggleAnimation(false);
+            sun.SetDayOfYear(WinterSolsticeDay);
+            sun.SetNorthOffset(0f);
+
+            tower.SetTowerConfig(35, 5, 3.0f); // Floor 6/35
+            society.SyncGroundElevation(tower.GroundElevationY);
+
+            geo.ClearGeoContext();
+            geo.LoadOfflineSample("PuneBaner");
+            Physics.SyncTransforms();
+
+            if (!geo.TryGetBuildingHandle(PuneSunPathEstimatedBuildingId, out OsmBuildingHandle target))
+            {
+                // Fallback: pick first estimated building
+                var all = geo.GeoContextRoot.GetComponentsInChildren<OsmBuildingHandle>(false);
+                for (int i = 0; i < all.Length; i++)
+                {
+                    if (all[i].isHeightEstimated) { target = all[i]; break; }
+                }
+            }
+
+            if (target == null)
+                return "FAIL [ClickToEdit]: Could not find estimated OSM building in PuneBaner.";
+
+            long targetId = target.osmId;
+            int origFloors = target.floors;
+            float beforeHeight = target.meshFilter != null && target.meshFilter.sharedMesh != null
+                ? target.meshFilter.sharedMesh.bounds.size.y
+                : 0f;
+
+            var auditBefore = SunlightAuditUtility.EvaluateActiveFloorSunlight(
+                sun, app.GetActivePlan(), app.GetRoomWidth(), app.GetRoomDepth(),
+                tower.ActiveFloorIndex, tower.TotalFloors, 30f);
+
+            // Raise to 30F
+            geo.SetBuildingFloorsOverride(targetId, 30);
+            Physics.SyncTransforms();
+
+            float afterHeight = target.meshFilter != null && target.meshFilter.sharedMesh != null
+                ? target.meshFilter.sharedMesh.bounds.size.y
+                : 0f;
+
+            if (target.floors != 30)
+                errors.Add($"Expected handle.floors=30, got {target.floors}.");
+            if (!target.isOverridden)
+                errors.Add("Expected handle.isOverridden=true after SetBuildingFloorsOverride.");
+            float expectedHeight = 30 * OsmDataClient.DefaultFloorHeightMeters;
+            if (Mathf.Abs(afterHeight - expectedHeight) > 0.5f)
+                errors.Add($"Expected mesh height ~{expectedHeight:F1}m, got {afterHeight:F1}m (before={beforeHeight:F1}m).");
+
+            var auditAfter = SunlightAuditUtility.EvaluateActiveFloorSunlight(
+                sun, app.GetActivePlan(), app.GetRoomWidth(), app.GetRoomDepth(),
+                tower.ActiveFloorIndex, tower.TotalFloors, 30f);
+
+            if (auditAfter.totalDirectSunHours >= auditBefore.totalDirectSunHours &&
+                string.Equals(auditAfter.primaryBlockerName, auditBefore.primaryBlockerName, StringComparison.Ordinal))
+            {
+                errors.Add($"Expected raising OSM #{targetId} to 30F to change sunlight audit (before={auditBefore.totalDirectSunHours:F1}h/{auditBefore.primaryBlockerName}, after={auditAfter.totalDirectSunHours:F1}h/{auditAfter.primaryBlockerName}).");
+            }
+
+            // Test hide & unhide
+            geo.SetBuildingHidden(targetId, true);
+            Physics.SyncTransforms();
+            if (target.gameObject.activeSelf)
+                errors.Add("SetBuildingHidden(true) did not deactivate building GameObject.");
+
+            geo.SetBuildingHidden(targetId, false);
+            Physics.SyncTransforms();
+            if (!target.gameObject.activeSelf)
+                errors.Add("SetBuildingHidden(false) did not reactivate building GameObject.");
+
+            if (errors.Count > 0)
+                return "FAIL [ClickToEdit]: " + string.Join("; ", errors);
+
+            return $"PASS [ClickToEdit]: OSM #{targetId} raised {origFloors}F ({beforeHeight:F1}m) -> 30F ({afterHeight:F1}m), audit {auditBefore.totalDirectSunHours:F1}h ({auditBefore.primaryBlockerName}) -> {auditAfter.totalDirectSunHours:F1}h ({auditAfter.primaryBlockerName}), hide/unhide verified.";
+        }
+        finally
+        {
+            geo.SetMapGroundStyle(origStyle);
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+    }
+
+    public static string RunNorthAlignmentCheck()
+    {
+        if (!TryGetRuntime(out var app, out var sun, out var tower, out var society, out var geo, out _, out string err))
+            return "FAIL [NorthAlignment]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+        string origStyle = geo.CurrentMapStyle;
+
+        try
+        {
+            geo.SetMapGroundStyle(MapTileGroundBuilder.StyleClayOnly);
+            geo.LoadOfflineSample("PuneBaner");
+
+            sun.SetNorthOffset(45f);
+            Quaternion expected = Quaternion.Euler(0f, -45f, 0f);
+            float angleErr = geo.GeoContextRoot != null
+                ? Quaternion.Angle(geo.GeoContextRoot.localRotation, expected)
+                : 999f;
+
+            if (angleErr > 0.25f)
+                errors.Add($"GeoContextRoot.localRotation expected -45deg Y, got {geo.GeoContextRoot?.localRotation.eulerAngles} (err={angleErr:F2}deg).");
+
+            float floorY = FindActiveFloorY();
+            if (!float.IsNaN(floorY) && Mathf.Abs(floorY) > 0.05f)
+                errors.Add($"Active floor drifted from Y=0 during North rotation: Y={floorY:F3}.");
+
+            if (errors.Count > 0)
+                return "FAIL [NorthAlignment]: " + string.Join("; ", errors);
+
+            return $"PASS [NorthAlignment]: NorthOffset=45deg -> GeoContextRoot.localRotation={geo.GeoContextRoot.localRotation.eulerAngles.y:F1}deg (err={angleErr:F3}deg), active unit pinned at Y=0.";
+        }
+        finally
+        {
+            geo.SetMapGroundStyle(origStyle);
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+    }
+
+    public static string RunHighFloorWalkthroughGeoCheck()
+    {
+        if (!TryGetRuntime(out var app, out _, out var tower, out var society, out var geo, out var wt, out string err))
+            return "FAIL [HighFloorWalkthroughGeo]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+        string origStyle = geo.CurrentMapStyle;
+
+        try
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+
+            geo.SetMapGroundStyle(MapTileGroundBuilder.StyleClayOnly);
+            geo.LoadOfflineSample("PuneBaner");
+
+            tower.SetTowerConfig(35, 17, 3.0f); // Floor 18 of 35
+            society.SyncGroundElevation(tower.GroundElevationY);
+
+            float expectedGroundY = -17 * 3.0f - 0.2f; // -51.2m
+            if (Mathf.Abs(tower.GroundElevationY - expectedGroundY) > 0.05f)
+                errors.Add($"Expected GroundElevationY ~ {expectedGroundY:F1}m, got {tower.GroundElevationY:F2}m.");
+
+            if (society.GroundAnchor == null || Mathf.Abs(society.GroundAnchor.localPosition.y - expectedGroundY) > 0.05f)
+                errors.Add($"GroundAnchor.localPosition.y expected ~{expectedGroundY:F1}m, got {society.GroundAnchor?.localPosition.y:F2}m.");
+
+            app.EnterWalkthrough();
+            if (app.CurrentCameraMode != InteriorPrototype.CameraMode.Walkthrough || !wt.IsActive)
+                errors.Add("Failed to enter Walkthrough mode.");
+
+            if (geo.GeoContextRoot == null || geo.GeoContextRoot.parent != society.GroundAnchor)
+                errors.Add("GeoContextRoot not parented under GroundAnchor during Walkthrough.");
+            else if (Mathf.Abs(geo.GeoContextRoot.position.y - expectedGroundY) > 0.1f)
+                errors.Add($"GeoContextRoot world Y expected ~{expectedGroundY:F1}m, got {geo.GeoContextRoot.position.y:F2}m.");
+
+            int activeBuildings = geo.GeoContextRoot != null
+                ? geo.GeoContextRoot.GetComponentsInChildren<OsmBuildingHandle>(false).Length
+                : 0;
+            if (activeBuildings <= 10 || (geo.LastSummary != null && activeBuildings != geo.LastSummary.buildingCount))
+                errors.Add($"Expected exact {geo.LastSummary?.buildingCount} active OSM buildings below Floor 18, got {activeBuildings}.");
+
+            app.ExitWalkthrough();
+            if (app.CurrentCameraMode != InteriorPrototype.CameraMode.Orbit)
+                errors.Add($"Failed to exit Walkthrough cleanly (mode={app.CurrentCameraMode}).");
+
+            if (errors.Count > 0)
+                return "FAIL [HighFloorWalkthroughGeo]: " + string.Join("; ", errors);
+
+            return $"PASS [HighFloorWalkthroughGeo]: Floor 18/35 Walkthrough active, GroundAnchor={society.GroundAnchor.localPosition.y:F1}m, GeoContextRoot worldY={geo.GeoContextRoot.position.y:F1}m, {activeBuildings} OSM buildings & {geo.LastSummary?.parkCount} parks below, exited cleanly.";
+        }
+        finally
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            geo.SetMapGroundStyle(origStyle);
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+    }
+
+    public static string RunSaveLoadAndCompatCheck()
+    {
+        if (!TryGetRuntime(out var app, out var sun, out _, out _, out var geo, out _, out string err))
+            return "FAIL [SaveLoadCompat]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+        string origStyle = geo.CurrentMapStyle;
+
+        try
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+
+            // 1. Save v4 JSON with PuneBaner + custom floor override + ClayOnly style
+            geo.SetMapGroundStyle(MapTileGroundBuilder.StyleClayOnly);
+            geo.LoadOfflineSample("PuneBaner");
+            geo.SetBuildingFloorsOverride(PuneNearEstimatedBuildingId, 28);
+
+            string v4Json = app.CaptureProject();
+            var parsed = app.ParseProject(v4Json, false);
+            if (parsed == null || parsed.version != 4 || parsed.environment == null)
+            {
+                errors.Add("Captured Phase 4 v4 JSON invalid.");
+            }
+            else
+            {
+                // Mutate away
+                geo.ClearGeoContext();
+                geo.SetMapGroundStyle(MapTileGroundBuilder.StyleCleanMap);
+                sun.SetCityPreset("Mumbai");
+
+                // Reload
+                app.RestoreProject(parsed);
+
+                if (!geo.IsGeoActive)
+                    errors.Add("RestoreProject did not reactivate GeoContextController.");
+                if (Math.Abs(geo.CurrentLat - PuneBanerLat) > 0.01 || Math.Abs(geo.CurrentLon - PuneBanerLon) > 0.01)
+                    errors.Add($"RestoreProject coords mismatch: ({geo.CurrentLat:F4}, {geo.CurrentLon:F4}).");
+                if (!string.Equals(geo.CurrentMapStyle, MapTileGroundBuilder.StyleClayOnly, StringComparison.Ordinal))
+                    errors.Add($"RestoreProject geoMapStyle expected ClayOnly, got '{geo.CurrentMapStyle}'.");
+                if (!geo.TryGetBuildingHandle(PuneNearEstimatedBuildingId, out var h) || h.floors != 28 || !h.isOverridden)
+                    errors.Add($"RestoreProject did not restore OSM #{PuneNearEstimatedBuildingId} override to 28F.");
+                var restoredSun = sun.ExportState();
+                if (Mathf.Abs(restoredSun.latitude - (float)PuneBanerLat) > 0.02f)
+                    errors.Add($"RestoreProject did not restore SunlightController lat to PuneBaner (got {restoredSun.latitude:F4}).");
+            }
+
+            // 2. Phase 1-3 v4 JSON without osmOverrides / geoMapStyle / geoLocationLabel
+            string legacyV4Json = "{\"version\":4,\"items\":[],\"surfaces\":[],\"environment\":{\"latitude\":18.5204,\"longitude\":73.8567,\"timezoneOffsetHours\":5.5,\"dayOfYear\":172,\"timeOfDayHours\":9.5,\"northOffsetDegrees\":0,\"cityPreset\":\"Pune\",\"totalFloors\":10,\"activeFloorIndex\":2,\"floorToFloorHeight\":3.0,\"societyPreset\":\"ClearPlot\"}}";
+            var parsedLegacy = app.ParseProject(legacyV4Json, false);
+            if (parsedLegacy == null)
+            {
+                errors.Add("Legacy Phase 1-3 v4 JSON failed to parse.");
+            }
+            else
+            {
+                app.RestoreProject(parsedLegacy);
+                if (geo.IsGeoActive)
+                    errors.Add("Legacy Phase 1-3 v4 JSON should leave GeoContextController inactive.");
+            }
+
+            if (errors.Count > 0)
+                return "FAIL [SaveLoadCompat]: " + string.Join("; ", errors);
+
+            return $"PASS [SaveLoadCompat]: v4 Geo location + osmOverrides (#{PuneNearEstimatedBuildingId}=28F) + geoMapStyle + sun calibration round-tripped; legacy Phase 1-3 v4 JSON loaded cleanly.";
+        }
+        finally
+        {
+            geo.SetMapGroundStyle(origStyle);
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+    }
+
+    public static string RunDiskCachePathCheck()
+    {
+        var errors = new List<string>();
+        string cachePath = OsmDataClient.GetCacheFilePath(PuneBanerLat, PuneBanerLon, 250f);
+
+        if (string.IsNullOrEmpty(cachePath) || cachePath.IndexOf("GeoCache", StringComparison.OrdinalIgnoreCase) < 0)
+            errors.Add($"Cache path does not contain 'GeoCache': '{cachePath}'.");
+
+        string dir = Path.GetDirectoryName(cachePath);
+        string probeFile = Path.Combine(dir ?? Application.persistentDataPath, "_phase4_probe.tmp");
+        try
+        {
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                Directory.CreateDirectory(dir);
+            File.WriteAllText(probeFile, "ok");
+            string readBack = File.ReadAllText(probeFile);
+            if (readBack != "ok")
+                errors.Add("Disk cache write/read mismatch.");
+        }
+        catch (Exception ex)
+        {
+            errors.Add("Disk cache write probe failed: " + ex.Message);
+        }
+        finally
+        {
+            try { if (File.Exists(probeFile)) File.Delete(probeFile); } catch { }
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [DiskCache]: " + string.Join("; ", errors);
+
+        return $"PASS [DiskCache]: Cache path valid & writable ({cachePath}).";
+    }
+
+    public static string PrepareScreenshotState(string stateName)
+    {
+        if (!TryGetRuntime(out var app, out var sun, out var tower, out var society, out var geo, out var wt, out string err))
+            return "FAIL [Screenshot]: " + err;
+
+        sun.ToggleAnimation(false);
+        sun.SetDayOfYear(SummerSolsticeDay);
+        sun.SetNorthOffset(0f);
+
+        switch (stateName)
+        {
+            case "TowerOverview_PuneBaner_35F":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+                app.GeneratePlan(Phase2VerifyTools.BuildTraced09mDoorBalconyPlan());
+                geo.SetMapGroundStyle(MapTileGroundBuilder.StyleClayOnly);
+                geo.LoadOfflineSample("PuneBaner");
+                tower.SetTowerConfig(35, 17, 3.0f); // Floor 18/35
+                society.SyncGroundElevation(tower.GroundElevationY);
+                sun.SetTimeOfDay(9.0f);
+                geo.SetSelectedBuilding(null);
+                app.EnterTowerOverview();
+                break;
+
+            case "TowerOverview_PuneBaner_ClickEdit30F":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+                app.GeneratePlan(Phase2VerifyTools.BuildTraced09mDoorBalconyPlan());
+                geo.SetMapGroundStyle(MapTileGroundBuilder.StyleClayOnly);
+                geo.LoadOfflineSample("PuneBaner");
+                tower.SetTowerConfig(35, 17, 3.0f); // Floor 18/35
+                society.SyncGroundElevation(tower.GroundElevationY);
+                sun.SetTimeOfDay(9.0f);
+                geo.SetBuildingFloorsOverride(PuneNearEstimatedBuildingId, 30);
+                if (geo.TryGetBuildingHandle(PuneNearEstimatedBuildingId, out var handle))
+                {
+                    geo.SetSelectedBuilding(handle);
+                }
+                app.EnterTowerOverview();
+                break;
+
+            case "Walkthrough_PuneBaner_Floor18_35":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+                app.GeneratePlan(Phase2VerifyTools.BuildTraced09mDoorBalconyPlan());
+                geo.ClearGeoContext();
+                geo.SetMapGroundStyle(MapTileGroundBuilder.StyleClayOnly);
+                geo.LoadOfflineSample("PuneBaner");
+                tower.SetTowerConfig(35, 17, 3.0f); // Floor 18/35 -> GroundAnchor ~ -51.2m
+                society.SyncGroundElevation(tower.GroundElevationY);
+                sun.SetTimeOfDay(9.5f);
+                geo.SetSelectedBuilding(null);
+                app.EnterWalkthrough();
+                wt.TeleportTo(new Vector3(-1.0f, 0.02f, 3.85f), -30f, 24f);
+                break;
+
+            case "TowerOverview_BengaluruWhitefield_35F":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+                app.GeneratePlan(Phase2VerifyTools.BuildTraced09mDoorBalconyPlan());
+                geo.SetMapGroundStyle(MapTileGroundBuilder.StyleClayOnly);
+                geo.LoadOfflineSample("BengaluruWhitefield");
+                tower.SetTowerConfig(35, 17, 3.0f); // Floor 18/35
+                society.SyncGroundElevation(tower.GroundElevationY);
+                sun.SetTimeOfDay(9.0f);
+                geo.SetSelectedBuilding(null);
+                app.EnterTowerOverview();
+                break;
+
+            default:
+                return "FAIL [Screenshot]: Unknown state " + stateName;
+        }
+
+        Physics.SyncTransforms();
+        var audit = SunlightAuditUtility.EvaluateActiveFloorSunlight(
+            sun, app.GetActivePlan(), app.GetRoomWidth(), app.GetRoomDepth(),
+            tower.ActiveFloorIndex, tower.TotalFloors, 30f);
+
+        return $"STATE [{stateName}]: mode={app.CurrentCameraMode}, label='{geo.CurrentLabel}', bldgs={geo.LastSummary?.buildingCount}, parks={geo.LastSummary?.parkCount}, floor={tower.ActiveFloorIndex + 1}/{tower.TotalFloors}, groundY={tower.GroundElevationY:F1}m, audit='{audit.summaryText}'";
+    }
+
+    static Rect ComputeActivePlotRect(InteriorPrototype app, float clearance)
+    {
+        float halfW = app.GetRoomWidth() * 0.5f;
+        float halfD = app.GetRoomDepth() * 0.5f;
+        float minX = -halfW;
+        float maxX = halfW;
+        float minZ = -halfD;
+        float maxZ = halfD;
+
+        var plan = app.GetActivePlan();
+        if (plan != null && plan.floorAreas != null && plan.floorAreas.Count > 0)
+        {
+            minX = float.MaxValue;
+            maxX = float.MinValue;
+            minZ = float.MaxValue;
+            maxZ = float.MinValue;
+            for (int i = 0; i < plan.floorAreas.Count; i++)
+            {
+                var fa = plan.floorAreas[i];
+                if (fa == null) continue;
+                if (fa.rect.xMin < minX) minX = fa.rect.xMin;
+                if (fa.rect.xMax > maxX) maxX = fa.rect.xMax;
+                if (fa.rect.yMin < minZ) minZ = fa.rect.yMin;
+                if (fa.rect.yMax > maxZ) maxZ = fa.rect.yMax;
+            }
+        }
+
+        return Rect.MinMaxRect(minX - clearance, minZ - clearance, maxX + clearance, maxZ + clearance);
+    }
+
+    static bool TryGetRuntime(
+        out InteriorPrototype app,
+        out SunlightController sun,
+        out TowerStacker tower,
+        out SocietyLayoutController society,
+        out GeoContextController geo,
+        out WalkthroughController wt,
+        out string error)
+    {
+        app = UnityEngine.Object.FindAnyObjectByType<InteriorPrototype>();
+        sun = UnityEngine.Object.FindAnyObjectByType<SunlightController>();
+        tower = app != null ? app.GetTowerStacker() : UnityEngine.Object.FindAnyObjectByType<TowerStacker>();
+        society = app != null ? app.GetSocietyController() : UnityEngine.Object.FindAnyObjectByType<SocietyLayoutController>();
+        geo = app != null ? app.GetGeoContextController() : UnityEngine.Object.FindAnyObjectByType<GeoContextController>();
+        wt = UnityEngine.Object.FindAnyObjectByType<WalkthroughController>();
+
+        if (app == null) { error = "InteriorPrototype not found in scene."; return false; }
+        if (sun == null) { error = "SunlightController not found in scene."; return false; }
+        if (tower == null) { error = "TowerStacker not found in scene."; return false; }
+        if (society == null) { error = "SocietyLayoutController not found in scene."; return false; }
+        if (geo == null) { error = "GeoContextController not found in scene."; return false; }
+        if (wt == null) { error = "WalkthroughController not found in scene."; return false; }
+        error = null;
+        return true;
+    }
+
+    static float FindActiveFloorY()
+    {
+        foreach (var sc in UnityEngine.Object.FindObjectsByType<InteriorPrototype.SurfaceClassifier>())
+        {
+            if (sc != null && sc.gameObject.activeInHierarchy && sc.category == InteriorPrototype.SurfaceCategory.Floor)
+            {
+                var col = sc.GetComponent<Collider>();
+                if (col != null) return col.bounds.max.y;
+                return sc.elevation;
+            }
+        }
+        return float.NaN;
     }
 }
 
