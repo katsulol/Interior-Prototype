@@ -18,7 +18,10 @@ public partial class InteriorPrototype
         public float northOffsetDegrees = 0f;   // 0° means +Z in Unity = True North
         public string cityPreset = "Pune";
 
-        // Reserved for Phase 2 (Indoor Lighting)
+        // Phase 2: Indoor Lighting & Walkthrough Defaults
+        public bool indoorLightsMasterOn = true;
+        public float indoorLightKelvin = 3200f;
+        public float walkthroughEyeHeight = 1.60f;
         public float indoorAmbientMultiplier = 1f;
 
         // Reserved for Phase 3 (Tower Stacker)
@@ -97,10 +100,23 @@ public partial class InteriorPrototype
     public string CaptureProject()
     {
         var sun = GetComponent<SunlightController>();
+        var lc = GetLightingController();
+        var wt = GetWalkthroughController();
+        var env = sun != null ? sun.ExportState() : new SiteEnvironmentData();
+        if (lc != null)
+        {
+            env.indoorLightsMasterOn = lc.MasterLightsOn;
+            env.indoorLightKelvin = lc.ColorTemperatureKelvin;
+            env.indoorAmbientMultiplier = lc.GlobalLightMultiplier;
+        }
+        if (wt != null)
+        {
+            env.walkthroughEyeHeight = wt.EyeHeight;
+        }
         var state = new ProjectData
         {
             layout = HasCustomLayout(activeLayout) ? activeLayout : null,
-            environment = sun != null ? sun.ExportState() : new SiteEnvironmentData()
+            environment = env
         };
         var ids = new HashSet<string>();
         foreach (var it in items)
@@ -187,7 +203,13 @@ public partial class InteriorPrototype
         env.timeOfDayHours = SanitizeFinite(env.timeOfDayHours, def.timeOfDayHours, 0f, 24f);
         env.northOffsetDegrees = float.IsFinite(env.northOffsetDegrees) ? Mathf.Repeat(env.northOffsetDegrees, 360f) : def.northOffsetDegrees;
         if (string.IsNullOrEmpty(env.cityPreset)) env.cityPreset = def.cityPreset;
-        env.indoorAmbientMultiplier = SanitizeFinite(env.indoorAmbientMultiplier, def.indoorAmbientMultiplier, 0f, 4f);
+        env.indoorLightKelvin = (!float.IsFinite(env.indoorLightKelvin) || env.indoorLightKelvin <= 0f)
+            ? def.indoorLightKelvin
+            : Mathf.Clamp(env.indoorLightKelvin, 2200f, 6500f);
+        env.walkthroughEyeHeight = (!float.IsFinite(env.walkthroughEyeHeight) || env.walkthroughEyeHeight <= 0f)
+            ? def.walkthroughEyeHeight
+            : Mathf.Clamp(env.walkthroughEyeHeight, 1.45f, 1.85f);
+        env.indoorAmbientMultiplier = SanitizeFinite(env.indoorAmbientMultiplier, def.indoorAmbientMultiplier, 0f, 2f);
         env.totalFloors = Mathf.Clamp(env.totalFloors, 1, 60);
         env.activeFloorIndex = Mathf.Clamp(env.activeFloorIndex, 0, env.totalFloors - 1);
         env.floorToFloorHeight = SanitizeFinite(env.floorToFloorHeight, def.floorToFloorHeight, 2f, 6f);
@@ -442,11 +464,27 @@ public partial class InteriorPrototype
         // Respawn furniture
         foreach (var d in state.items) Spawn(Copy(d));
 
-        // Restore site environment / sunlight without snapping camera
+        // Restore site environment / sunlight / indoor lighting / walkthrough eye height without snapping camera
         var sun = GetComponent<SunlightController>();
         if (sun != null && state.environment != null)
         {
             sun.ImportState(state.environment);
+        }
+        var lc = GetLightingController();
+        if (lc != null)
+        {
+            if (state.environment != null)
+            {
+                lc.SetMasterLightsOn(state.environment.indoorLightsMasterOn);
+                lc.SetColorTemperatureKelvin(state.environment.indoorLightKelvin);
+                lc.SetGlobalLightMultiplier(state.environment.indoorAmbientMultiplier);
+            }
+            lc.RefreshAllLamps();
+        }
+        var wt = GetWalkthroughController();
+        if (wt != null && state.environment != null)
+        {
+            wt.SetEyeHeight(state.environment.walkthroughEyeHeight);
         }
 
         wallsVisible = true;
