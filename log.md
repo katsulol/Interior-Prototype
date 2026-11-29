@@ -720,3 +720,29 @@ User requested:
 - Astronomical sanity verified for Pune (`North = 0°`): 07:30 East (`+X`), 17:00 West (`-X`), Dec 21 midday South (`-Z`, 36.8° lower than Jun 21).
 - Custom floor plan with interior + balcony + windows: ceiling slab generated over interior only; balcony remains open to sky.
 - Save/Load v4 roundtrip, v3 backward compatibility, and Undo/Redo verified.
+
+---
+
+## [Phase 2] First-Person WASD Walkthrough, Artificial Lighting & Color Shade Controls
+
+**Date:** 2026-11-29  
+**Branch:** `phase-2/walkthrough-and-indoor-lighting`  
+**Status:** Completed & Verified in Unity 6000.5.6f1 Play Mode (0 Errors, 0 Warnings)
+
+### Files Added / Modified
+- **Created:**
+  - `InteriorPrototype/Assets/Scripts/WalkthroughController.cs` — Headless first-person `CharacterController` rig (`radius = 0.26m` / `0.52m` diameter, `height = 1.72m`, `stepOffset = 0.25m`, `eyeHeight = 1.60m` clamped `1.45m..1.85m`), unobstructed spiral spawning ignoring floor/carpet colliders while avoiding solid furniture, dual mouse-look (pointer-lock + right-drag + `Tab`/`Esc` cursor unlock), gravity + void-fall respawn, and live pass-through hotkeys (`[`/`]`, `T`, `L`, `V`/`Esc`).
+  - `InteriorPrototype/Assets/Scripts/LightingAtmosphereController.cs` — Headless master artificial lighting controller (`MasterLightsOn`, `GlobalLightMultiplier`, `ColorTemperatureKelvin` `2200K..6500K`, `Warm2700K`/`Neutral4000K`/`Daylight6000K`/`EveningCozy` presets), emissive lamp `"Fixture"` shader feedback (`_EMISSION` enabled on ON, disabled + black on OFF), dusk/night interior bounce ambient safeguard (`sun.elevationDeg < 5°`), and 8 India-tuned tropical light-neutral/terracotta/pastel swatches + HSV shade/intensity adjuster (`AdjustColorShade`).
+  - `InteriorPrototype/Assets/Editor/Phase2VerifyTools.cs` — `[MenuItem("Tools/Phase 2/Verify Walkthrough & Lighting")]` and Play Mode verification & snapshot helpers.
+- **Modified:**
+  - `InteriorPrototype/Assets/Scripts/InteriorPrototype.cs` — Added `CameraMode { Orbit, TopDown, Walkthrough }`, `CurrentCameraMode`, `IsWalkthroughActive`, `OnCameraModeChanged`, `EnterWalkthrough()`/`ExitWalkthrough()`/`ToggleWalkthrough()` with visual state save/restore (`wallsVisible`, `ceilingMode`, `topDown`, FOV `65°`/`60°`), guarded `Update()` and `LateUpdateCamera()`, exposed `GetAllItems()`, `GetFloorSurfaces()`, `GetWalkthroughController()`, `GetLightingController()`, `GetAdjustedActiveColor()`, switched palette to 8 tropical swatches, and hooked `RefreshAllLamps()` across spawn/apply/delete/restore.
+  - `InteriorPrototype/Assets/Scripts/InteriorPrototype.Project.cs` — Extended `SiteEnvironmentData` (v4, backward-compatible with Phase 1 v4 & v3) with `indoorLightsMasterOn`, `indoorLightKelvin` (clamped `2200..6500`), and `walkthroughEyeHeight` (clamped `1.45..1.85`), wired into `CaptureProject()`/`RestoreProject()`.
+  - `InteriorPrototype/Assets/Scripts/EditorUIManager.cs` — Added top-bar `Walkthrough (V)` toggle, auto-hide of edit panels + translucent top-center `WalkthroughHudBar` (`Exit`, `Lights ON/OFF`, Kelvin cycle) on `OnCameraModeChanged`, kept Phase 1 Sun Dev Strip accessible when cursor is unlocked, and added 8 tropical swatches + live shade preview + temporary `Shade (Light/Dark)` & `Intensity (Saturation)` sliders under Materials.
+
+### Verification Summary (Live Unity 6000.5.6f1 Play Mode)
+- Zero console errors and zero console warnings on compile and Play Mode.
+- Capsule geometry verified (`radius = 0.26m`, `diameter = 0.52m <= 0.56m`, `stepOffset = 0.25m`); glided cleanly through default `1.0m` door, traced `0.9m` balcony door, and carpets while blocked by solid walls, sofa, and glass railing.
+- Unobstructed spawn verified: `Double Bed` at `(0, 0, 0)` avoided cleanly on `EnterWalkthrough()`.
+- Clean mode switching verified: editor chrome hides, walls force visible, ceiling switches to `Visible` (`FOV 65°`), Orbit camera never fights; `ExitWalkthrough()` restores exact prior Orbit/TopDown mode, walls, and `ShadowsOnly` ceiling (`FOV 60°`).
+- Live sunlight + indoor lighting verified across `09:30 AM` (Lights OFF, non-emissive fixtures), `17:30 PM` golden hour + `Warm2700K` emissive lamps, and `21:00 PM` night `Warm2700K` vs `Neutral4000K` vs `Daylight6000K` + dusk ambient safeguard.
+- Tropical palette, HSV shade adjuster, shaded wall painting + Undo/Redo, v4 JSON Save/Load roundtrip, and Phase 1 v4 backward compatibility verified.

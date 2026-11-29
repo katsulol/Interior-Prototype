@@ -379,6 +379,7 @@ public class LightingAtmosphereController : MonoBehaviour
         }
         else
         {
+            mat.DisableKeyword("_EMISSION");
             mat.SetColor(EmissionColorId, Color.black);
         }
     }

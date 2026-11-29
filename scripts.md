@@ -1,15 +1,18 @@
 ﻿# Complete Project Scripts Archive
-Last updated: 2026-11-29 17:03:54
+Last updated: 2026-11-29 17:44:21
 
 ## Table of Contents
 1. [Assets/Scripts/InteriorPrototype.cs](#1-assetsscriptsinteriorprototypecs)
 2. [Assets/Scripts/InteriorPrototype.Project.cs](#2-assetsscriptsinteriorprototypeprojectcs)
 3. [Assets/Scripts/SolarMath.cs](#3-assetsscriptssolarmathcs)
 4. [Assets/Scripts/SunlightController.cs](#4-assetsscriptssunlightcontrollercs)
-5. [Assets/Scripts/EditorUIManager.cs](#5-assetsscriptseditoruimanagercs)
-6. [Assets/Scripts/FloorPlanEditor.cs](#6-assetsscriptsfloorplaneditorcs)
-7. [Assets/Editor/SetupPrototypeScene.cs](#7-assetseditorsetupprototypescenecs)
-8. [Assets/Editor/Phase1VerifyTools.cs](#8-assetseditorphase1verifytoolscs)
+5. [Assets/Scripts/WalkthroughController.cs](#5-assetsscriptswalkthroughcontrollercs)
+6. [Assets/Scripts/LightingAtmosphereController.cs](#6-assetsscriptslightingatmospherecontrollercs)
+7. [Assets/Scripts/EditorUIManager.cs](#7-assetsscriptseditoruimanagercs)
+8. [Assets/Scripts/FloorPlanEditor.cs](#8-assetsscriptsfloorplaneditorcs)
+9. [Assets/Editor/SetupPrototypeScene.cs](#9-assetseditorsetupprototypescenecs)
+10. [Assets/Editor/Phase1VerifyTools.cs](#10-assetseditorphase1verifytoolscs)
+11. [Assets/Editor/Phase2VerifyTools.cs](#11-assetseditorphase2verifytoolscs)
 
 ---
 
@@ -41,6 +44,17 @@ public partial class InteriorPrototype : MonoBehaviour
         Visible,
         Off
     }
+
+    public enum CameraMode
+    {
+        Orbit,
+        TopDown,
+        Walkthrough
+    }
+
+    public CameraMode CurrentCameraMode { get; private set; } = CameraMode.Orbit;
+    public bool IsWalkthroughActive => CurrentCameraMode == CameraMode.Walkthrough;
+    public event Action<CameraMode> OnCameraModeChanged;
 
     public class SurfaceClassifier : MonoBehaviour
     {
@@ -80,7 +94,13 @@ public partial class InteriorPrototype : MonoBehaviour
     readonly List<Renderer> ceilingRenderers = new List<Renderer>();
     CeilingRenderMode ceilingMode = CeilingRenderMode.ShadowsOnly;
     readonly List<Material> ownedMaterials = new List<Material>();
-    readonly Color[] palette = { new Color(.88f,.85f,.77f), new Color(.28f,.48f,.56f), new Color(.62f,.35f,.29f), new Color(.38f,.52f,.37f), Color.white, new Color(.2f,.22f,.26f) };
+    Color[] palette => LightingAtmosphereController.TropicalPaletteColors;
+    WalkthroughController walkthroughController;
+    LightingAtmosphereController lightingController;
+    bool savedWallsVisible = true;
+    CeilingRenderMode savedCeilingMode = CeilingRenderMode.ShadowsOnly;
+    bool savedTopDown;
+    int lastCameraModeSwitchFrame = -1;
     Camera cam;
     Material baseMaterial;
     Item selected, moving;
@@ -387,10 +407,20 @@ public partial class InteriorPrototype : MonoBehaviour
         foreach (Transform t in transform) if (!existing.Contains(t)) building.Add(t.gameObject);
         for (int i = 0; i < wallFaces.Count; i++) wallFaces[i].gameObject.name = "sample-face-" + i;
 
-        // Attach headless real-sunlight controller before initial history snapshot
+        // Attach headless real-sunlight, indoor lighting, and walkthrough controllers before initial history snapshot
         if (GetComponent<SunlightController>() == null)
         {
             gameObject.AddComponent<SunlightController>();
+        }
+        lightingController = GetComponent<LightingAtmosphereController>();
+        if (lightingController == null)
+        {
+            lightingController = gameObject.AddComponent<LightingAtmosphereController>();
+        }
+        walkthroughController = GetComponent<WalkthroughController>();
+        if (walkthroughController == null)
+        {
+            walkthroughController = gameObject.AddComponent<WalkthroughController>();
         }
 
         InitializeProjectHistory();
@@ -520,6 +550,7 @@ public partial class InteriorPrototype : MonoBehaviour
         sc.category = SurfaceCategory.Furniture;
         sc.surfaceId = d.id;
         Apply(it);
+        GetLightingController()?.RefreshAllLamps();
         return it;
     }
 
@@ -930,7 +961,14 @@ public partial class InteriorPrototype : MonoBehaviour
                 r.name == "Piston" || r.name == "Footrest" || (r.name.StartsWith("Arm") && it.data.kind == "Office Chair")) continue;
             if (r.sharedMaterial != null) r.sharedMaterial.color = it.data.color;
         }
-        if (it.light != null) { it.light.color = it.data.color; it.light.intensity = it.data.intensity; it.light.range = it.data.range; it.light.enabled = it.data.enabled; }
+        if (it.light != null)
+        {
+            it.light.color = it.data.color;
+            it.light.intensity = it.data.intensity;
+            it.light.range = it.data.range;
+            it.light.enabled = it.data.enabled;
+            GetLightingController()?.RefreshAllLamps();
+        }
     }
 
     ItemData Copy(ItemData d) => JsonUtility.FromJson<ItemData>(JsonUtility.ToJson(d));
@@ -938,7 +976,7 @@ public partial class InteriorPrototype : MonoBehaviour
     void BeginPlace(string kind)
     {
         CancelMove(); paintMode = false;
-        moving = Spawn(new ItemData { kind = kind, color = activeColor });
+        moving = Spawn(new ItemData { kind = kind, color = GetAdjustedActiveColor() });
         selected = moving; newPlacement = true; grabOffset = Vector3.zero;
         message = "Move cursor into room. Click to place. R: rotate. Shift: freehand. Esc: cancel.";
     }
@@ -1210,9 +1248,47 @@ public partial class InteriorPrototype : MonoBehaviour
         edges[11].localPosition = new Vector3(hx, 0, hz); edges[11].localScale = new Vector3(t, size.y, t);
     }
 
+    bool IsAnyInputFieldFocused()
+    {
+        if (GUIUtility.keyboardControl != 0) return true;
+        var es = EventSystem.current;
+        if (es != null && es.currentSelectedGameObject != null)
+        {
+            if (es.currentSelectedGameObject.GetComponent<UnityEngine.UI.InputField>() != null) return true;
+        }
+        return false;
+    }
+
+    void SyncOrbitTopDownMode()
+    {
+        if (IsWalkthroughActive) return;
+        CameraMode desired = topDown ? CameraMode.TopDown : CameraMode.Orbit;
+        if (CurrentCameraMode != desired)
+        {
+            CurrentCameraMode = desired;
+            OnCameraModeChanged?.Invoke(CurrentCameraMode);
+        }
+    }
+
     void Update()
     {
         if (cam == null || planEditing) return;
+
+        if (IsWalkthroughActive)
+        {
+            if (Time.frameCount > lastCameraModeSwitchFrame && !IsAnyInputFieldFocused() && Input.GetKeyDown(KeyCode.V))
+            {
+                ExitWalkthrough();
+            }
+            return;
+        }
+
+        if (Time.frameCount > lastCameraModeSwitchFrame && !IsAnyInputFieldFocused() && Input.GetKeyDown(KeyCode.V))
+        {
+            EnterWalkthrough();
+            return;
+        }
+
         if (Input.GetKeyDown(KeyCode.Escape)) { CancelMove(); paintMode = false; }
 
         bool overUI = (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject()) 
@@ -1223,11 +1299,13 @@ public partial class InteriorPrototype : MonoBehaviour
         {
             topDown = !topDown;
             spaceHoldTopDown = true;
+            SyncOrbitTopDownMode();
         }
         else if (Input.GetKeyUp(KeyCode.Space) && spaceHoldTopDown)
         {
             topDown = !topDown;
             spaceHoldTopDown = false;
+            SyncOrbitTopDownMode();
         }
 
         // Camera input updates target values (smoothed in LateUpdate)
@@ -1400,9 +1478,10 @@ public partial class InteriorPrototype : MonoBehaviour
                 var r = hit.collider.GetComponent<Renderer>();
                 if (wallFaces.Contains(r))
                 {
-                    if (r.sharedMaterial.color != activeColor)
+                    Color shadedColor = GetAdjustedActiveColor();
+                    if (r.sharedMaterial.color != shadedColor)
                     {
-                        r.sharedMaterial.color = activeColor;
+                        r.sharedMaterial.color = shadedColor;
                         CommitProjectState();
                         message = "Wall face painted. (Ctrl+Z to undo)";
                     }
@@ -1424,7 +1503,7 @@ public partial class InteriorPrototype : MonoBehaviour
 
     void LateUpdateCamera()
     {
-        if (cam == null) return;
+        if (cam == null || IsWalkthroughActive) return;
         currentFocus = Vector3.SmoothDamp(currentFocus, targetFocus, ref focusVelocity, 0.06f);
         currentYaw = Mathf.SmoothDampAngle(currentYaw, targetYaw, ref yawVelocity, 0.08f);
         currentPitch = Mathf.SmoothDampAngle(currentPitch, targetPitch, ref pitchVelocity, 0.08f);
@@ -1450,6 +1529,7 @@ public partial class InteriorPrototype : MonoBehaviour
         if (moving == selected) CancelMove();
         if (selected == null) return;
         items.Remove(selected); Destroy(selected.root); selected = null;
+        GetLightingController()?.RefreshAllLamps();
         CommitProjectState();
     }
 
@@ -1487,7 +1567,95 @@ public partial class InteriorPrototype : MonoBehaviour
     public void SetPaintMode(bool enabled) { CancelMove(); paintMode = enabled; }
     public Color GetCurrentActiveColor() => activeColor;
     public void SetCurrentActiveColor(Color c) => activeColor = c;
+    public Color GetAdjustedActiveColor()
+    {
+        var lc = GetLightingController();
+        return lc != null ? lc.GetAdjustedColor(activeColor) : activeColor;
+    }
     public Color[] GetPaletteColors() => palette;
+    public IReadOnlyList<Item> GetAllItems() => items;
+    public IReadOnlyList<SurfaceClassifier> GetFloorSurfaces()
+    {
+        var result = new List<SurfaceClassifier>();
+        var classifiers = GetComponentsInChildren<SurfaceClassifier>(true);
+        for (int i = 0; i < classifiers.Length; i++)
+        {
+            if (classifiers[i] != null && classifiers[i].category == SurfaceCategory.Floor)
+            {
+                result.Add(classifiers[i]);
+            }
+        }
+        return result;
+    }
+    public WalkthroughController GetWalkthroughController()
+    {
+        if (walkthroughController == null) walkthroughController = GetComponent<WalkthroughController>();
+        return walkthroughController;
+    }
+    public LightingAtmosphereController GetLightingController()
+    {
+        if (lightingController == null) lightingController = GetComponent<LightingAtmosphereController>();
+        return lightingController;
+    }
+
+    public void EnterWalkthrough()
+    {
+        if (planEditing || IsWalkthroughActive || cam == null) return;
+
+        CancelMove();
+        paintMode = false;
+        selected = null;
+        if (selectionBox != null) selectionBox.SetActive(false);
+
+        savedWallsVisible = wallsVisible;
+        savedCeilingMode = ceilingMode;
+        savedTopDown = topDown;
+        spaceHoldTopDown = false;
+
+        SetWallsVisible(true);
+        SetCeilingRenderMode(CeilingRenderMode.Visible);
+
+        cam.orthographic = false;
+        cam.fieldOfView = 65f;
+
+        if (walkthroughController == null)
+        {
+            walkthroughController = GetComponent<WalkthroughController>() ?? gameObject.AddComponent<WalkthroughController>();
+        }
+
+        Vector3 spawnPos = walkthroughController.FindBestWalkthroughSpawn(GetFloorSurfaces(), out float initialYaw);
+        CurrentCameraMode = CameraMode.Walkthrough;
+        lastCameraModeSwitchFrame = Time.frameCount;
+        walkthroughController.Activate(cam, spawnPos, initialYaw);
+        OnCameraModeChanged?.Invoke(CurrentCameraMode);
+    }
+
+    public void ExitWalkthrough()
+    {
+        if (!IsWalkthroughActive) return;
+
+        if (walkthroughController != null) walkthroughController.Deactivate();
+
+        SetWallsVisible(savedWallsVisible);
+        SetCeilingRenderMode(savedCeilingMode);
+        topDown = savedTopDown;
+
+        if (cam != null)
+        {
+            cam.fieldOfView = 60f;
+            cam.orthographic = topDown;
+        }
+
+        CurrentCameraMode = savedTopDown ? CameraMode.TopDown : CameraMode.Orbit;
+        lastCameraModeSwitchFrame = Time.frameCount;
+        OnCameraModeChanged?.Invoke(CurrentCameraMode);
+    }
+
+    public void ToggleWalkthrough()
+    {
+        if (IsWalkthroughActive) ExitWalkthrough();
+        else EnterWalkthrough();
+    }
     public int GetPositionSnapIndex() => posSnapIndex;
     public void SetPositionSnapIndex(int i) => posSnapIndex = Mathf.Clamp(i, 0, posSnapOptions.Length - 1);
     public int GetRotationSnapIndex() => rotSnapIndex;
@@ -1529,7 +1697,7 @@ public partial class InteriorPrototype : MonoBehaviour
         }
     }
     public bool GetTopDownView() => topDown;
-    public void SetTopDownView(bool td) => topDown = td;
+    public void SetTopDownView(bool td) { topDown = td; SyncOrbitTopDownMode(); }
     public void ResetCameraView() { targetFocus = new Vector3(0, 1, 0); targetDistance = 12f; targetYaw = 35f; targetPitch = 48f; }
     public void FocusOnSelected() { if (selected != null) targetFocus = selected.data.position + Vector3.up * 0.5f; }
     public void StartPlacingItem(string kind) => BeginPlace(kind);
@@ -1557,7 +1725,7 @@ public partial class InteriorPrototype : MonoBehaviour
     public void ApplyColorToSelected()
     {
         if (selected == null) return;
-        selected.data.color = activeColor;
+        selected.data.color = GetAdjustedActiveColor();
         Apply(selected);
         CommitProjectState();
     }
@@ -1794,7 +1962,10 @@ public partial class InteriorPrototype
         public float northOffsetDegrees = 0f;   // 0° means +Z in Unity = True North
         public string cityPreset = "Pune";
 
-        // Reserved for Phase 2 (Indoor Lighting)
+        // Phase 2: Indoor Lighting & Walkthrough Defaults
+        public bool indoorLightsMasterOn = true;
+        public float indoorLightKelvin = 3200f;
+        public float walkthroughEyeHeight = 1.60f;
         public float indoorAmbientMultiplier = 1f;
 
         // Reserved for Phase 3 (Tower Stacker)
@@ -1873,10 +2044,23 @@ public partial class InteriorPrototype
     public string CaptureProject()
     {
         var sun = GetComponent<SunlightController>();
+        var lc = GetLightingController();
+        var wt = GetWalkthroughController();
+        var env = sun != null ? sun.ExportState() : new SiteEnvironmentData();
+        if (lc != null)
+        {
+            env.indoorLightsMasterOn = lc.MasterLightsOn;
+            env.indoorLightKelvin = lc.ColorTemperatureKelvin;
+            env.indoorAmbientMultiplier = lc.GlobalLightMultiplier;
+        }
+        if (wt != null)
+        {
+            env.walkthroughEyeHeight = wt.EyeHeight;
+        }
         var state = new ProjectData
         {
             layout = HasCustomLayout(activeLayout) ? activeLayout : null,
-            environment = sun != null ? sun.ExportState() : new SiteEnvironmentData()
+            environment = env
         };
         var ids = new HashSet<string>();
         foreach (var it in items)
@@ -1963,7 +2147,13 @@ public partial class InteriorPrototype
         env.timeOfDayHours = SanitizeFinite(env.timeOfDayHours, def.timeOfDayHours, 0f, 24f);
         env.northOffsetDegrees = float.IsFinite(env.northOffsetDegrees) ? Mathf.Repeat(env.northOffsetDegrees, 360f) : def.northOffsetDegrees;
         if (string.IsNullOrEmpty(env.cityPreset)) env.cityPreset = def.cityPreset;
-        env.indoorAmbientMultiplier = SanitizeFinite(env.indoorAmbientMultiplier, def.indoorAmbientMultiplier, 0f, 4f);
+        env.indoorLightKelvin = (!float.IsFinite(env.indoorLightKelvin) || env.indoorLightKelvin <= 0f)
+            ? def.indoorLightKelvin
+            : Mathf.Clamp(env.indoorLightKelvin, 2200f, 6500f);
+        env.walkthroughEyeHeight = (!float.IsFinite(env.walkthroughEyeHeight) || env.walkthroughEyeHeight <= 0f)
+            ? def.walkthroughEyeHeight
+            : Mathf.Clamp(env.walkthroughEyeHeight, 1.45f, 1.85f);
+        env.indoorAmbientMultiplier = SanitizeFinite(env.indoorAmbientMultiplier, def.indoorAmbientMultiplier, 0f, 2f);
         env.totalFloors = Mathf.Clamp(env.totalFloors, 1, 60);
         env.activeFloorIndex = Mathf.Clamp(env.activeFloorIndex, 0, env.totalFloors - 1);
         env.floorToFloorHeight = SanitizeFinite(env.floorToFloorHeight, def.floorToFloorHeight, 2f, 6f);
@@ -2218,11 +2408,27 @@ public partial class InteriorPrototype
         // Respawn furniture
         foreach (var d in state.items) Spawn(Copy(d));
 
-        // Restore site environment / sunlight without snapping camera
+        // Restore site environment / sunlight / indoor lighting / walkthrough eye height without snapping camera
         var sun = GetComponent<SunlightController>();
         if (sun != null && state.environment != null)
         {
             sun.ImportState(state.environment);
+        }
+        var lc = GetLightingController();
+        if (lc != null)
+        {
+            if (state.environment != null)
+            {
+                lc.SetMasterLightsOn(state.environment.indoorLightsMasterOn);
+                lc.SetColorTemperatureKelvin(state.environment.indoorLightKelvin);
+                lc.SetGlobalLightMultiplier(state.environment.indoorAmbientMultiplier);
+            }
+            lc.RefreshAllLamps();
+        }
+        var wt = GetWalkthroughController();
+        if (wt != null && state.environment != null)
+        {
+            wt.SetEyeHeight(state.environment.walkthroughEyeHeight);
         }
 
         wallsVisible = true;
@@ -2953,7 +3159,1079 @@ public class SunlightController : MonoBehaviour
 
 ---
 
-## 5. Assets/Scripts/EditorUIManager.cs
+## 5. Assets/Scripts/WalkthroughController.cs
+```csharp
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.EventSystems;
+
+/// <summary>
+/// Headless first-person walkthrough controller (zero uGUI).
+/// Owns a doorway-safe CharacterController rig (radius 0.26m / diameter 0.52m),
+/// unobstructed spawn search, WASD + gravity movement, dual mouse-look
+/// (pointer-lock + right-drag), and pass-through sunlight/lighting hotkeys.
+/// </summary>
+public class WalkthroughController : MonoBehaviour
+{
+    public const float DefaultRadius = 0.26f;
+    public const float DefaultHeight = 1.72f;
+    public const float DefaultStepOffset = 0.25f;
+    public const float DefaultSlopeLimit = 45f;
+    public const float DefaultSkinWidth = 0.03f;
+    public const float DefaultEyeHeight = 1.60f;
+    public const float MinEyeHeight = 1.45f;
+    public const float MaxEyeHeight = 1.85f;
+
+    [Header("Character Dimensions (Doorway-Safe)")]
+    [SerializeField] private float ccRadius = DefaultRadius;
+    [SerializeField] private float ccHeight = DefaultHeight;
+    [SerializeField] private float ccStepOffset = DefaultStepOffset;
+    [SerializeField] private float ccSlopeLimit = DefaultSlopeLimit;
+    [SerializeField] private float ccSkinWidth = DefaultSkinWidth;
+    [SerializeField, Range(MinEyeHeight, MaxEyeHeight)] private float eyeHeight = DefaultEyeHeight;
+
+    [Header("Movement & Look")]
+    [SerializeField] private float walkSpeed = 2.2f;
+    [SerializeField] private float sprintSpeed = 3.8f;
+    [SerializeField] private float slowSpeed = 1.0f;
+    [SerializeField] private float gravity = -9.81f;
+    [SerializeField] private float mouseSensitivity = 2.2f;
+    [SerializeField] private float minPitch = -75f;
+    [SerializeField] private float maxPitch = 75f;
+    [SerializeField] private float killFloorY = -5f;
+
+    private InteriorPrototype app;
+    private SunlightController sun;
+    private LightingAtmosphereController lighting;
+
+    private GameObject playerObj;
+    private CharacterController cc;
+    private Camera activeCam;
+
+    private float yaw;
+    private float pitch;
+    private float verticalVelocity;
+    private Vector3 lastSafePosition;
+    private bool rightDragging;
+    private int activatedFrame = -1;
+
+    private readonly Collider[] overlapBuffer = new Collider[32];
+
+    public bool IsActive { get; private set; }
+    public bool IsCursorLocked => Cursor.lockState == CursorLockMode.Locked;
+    public CharacterController Character => cc;
+    public float EyeHeight => eyeHeight;
+    public float Yaw => yaw;
+    public float Pitch => pitch;
+
+    private void Awake()
+    {
+        CacheSiblingControllers();
+        EnsurePlayerRig();
+    }
+
+    private void CacheSiblingControllers()
+    {
+        if (app == null) app = GetComponent<InteriorPrototype>();
+        if (sun == null) sun = GetComponent<SunlightController>();
+        if (lighting == null) lighting = GetComponent<LightingAtmosphereController>();
+    }
+
+    private void EnsurePlayerRig()
+    {
+        if (playerObj != null && cc != null) return;
+
+        if (playerObj == null)
+        {
+            playerObj = new GameObject("WalkthroughPlayer");
+            playerObj.transform.SetParent(transform, false);
+        }
+
+        cc = playerObj.GetComponent<CharacterController>();
+        if (cc == null) cc = playerObj.AddComponent<CharacterController>();
+
+        cc.radius = ccRadius;
+        cc.height = ccHeight;
+        cc.center = new Vector3(0f, ccHeight * 0.5f, 0f);
+        cc.stepOffset = ccStepOffset;
+        cc.slopeLimit = ccSlopeLimit;
+        cc.skinWidth = ccSkinWidth;
+        cc.minMoveDistance = 0f;
+
+        if (!IsActive)
+        {
+            playerObj.SetActive(false);
+        }
+    }
+
+    public void SetEyeHeight(float meters)
+    {
+        if (!float.IsFinite(meters)) return;
+        eyeHeight = Mathf.Clamp(meters, MinEyeHeight, MaxEyeHeight);
+        if (IsActive) SyncCameraTransform();
+    }
+
+    public void Activate(Camera cam, Vector3 spawnPosition, float initialYaw = 0f)
+    {
+        CacheSiblingControllers();
+        EnsurePlayerRig();
+
+        activeCam = cam != null ? cam : Camera.main;
+        IsActive = true;
+        activatedFrame = Time.frameCount;
+        rightDragging = false;
+
+        UnlockCursor();
+        playerObj.SetActive(true);
+        TeleportTo(spawnPosition, initialYaw, 0f);
+    }
+
+    public void Deactivate()
+    {
+        UnlockCursor();
+        IsActive = false;
+        rightDragging = false;
+        verticalVelocity = 0f;
+        activeCam = null;
+
+        if (playerObj != null)
+        {
+            playerObj.SetActive(false);
+        }
+    }
+
+    public void TeleportTo(Vector3 position, float yawDeg, float pitchDeg = 0f)
+    {
+        EnsurePlayerRig();
+        if (!float.IsFinite(position.x) || !float.IsFinite(position.y) || !float.IsFinite(position.z))
+            position = Vector3.up * 0.02f;
+
+        bool wasEnabled = cc.enabled;
+        cc.enabled = false;
+        playerObj.transform.position = position;
+        cc.enabled = wasEnabled || IsActive;
+
+        yaw = float.IsFinite(yawDeg) ? Mathf.Repeat(yawDeg, 360f) : 0f;
+        pitch = float.IsFinite(pitchDeg) ? Mathf.Clamp(pitchDeg, minPitch, maxPitch) : 0f;
+        verticalVelocity = 0f;
+        lastSafePosition = position;
+
+        SyncCameraTransform();
+    }
+
+    public CollisionFlags MoveStep(Vector3 worldHorizontalDelta)
+    {
+        EnsurePlayerRig();
+        if (!playerObj.activeSelf || !cc.enabled) return CollisionFlags.None;
+
+        Vector3 motion = new Vector3(
+            float.IsFinite(worldHorizontalDelta.x) ? worldHorizontalDelta.x : 0f,
+            -0.05f,
+            float.IsFinite(worldHorizontalDelta.z) ? worldHorizontalDelta.z : 0f);
+
+        CollisionFlags flags = cc.Move(motion);
+        if (cc.isGrounded && playerObj.transform.position.y > -2f)
+        {
+            lastSafePosition = playerObj.transform.position;
+        }
+        SyncCameraTransform();
+        return flags;
+    }
+
+    public Vector3 FindBestWalkthroughSpawn(
+        IReadOnlyList<InteriorPrototype.SurfaceClassifier> floors,
+        out float initialYaw)
+    {
+        CacheSiblingControllers();
+        EnsurePlayerRig();
+        Physics.SyncTransforms();
+
+        InteriorPrototype.SurfaceClassifier bestInterior = null;
+        float bestInteriorArea = -1f;
+        InteriorPrototype.SurfaceClassifier bestAny = null;
+        float bestAnyArea = -1f;
+
+        if (floors != null)
+        {
+            for (int i = 0; i < floors.Count; i++)
+            {
+                var sc = floors[i];
+                if (sc == null || !sc.gameObject.activeInHierarchy) continue;
+                if (sc.category != InteriorPrototype.SurfaceCategory.Floor) continue;
+                if (BelongsToFurnitureItem(sc.transform, out _)) continue;
+
+                Rect r = ResolveFloorRect(sc);
+                float area = r.width * r.height;
+                if (area > bestAnyArea)
+                {
+                    bestAnyArea = area;
+                    bestAny = sc;
+                }
+
+                if (!IsExteriorFloor(sc) && area > bestInteriorArea)
+                {
+                    bestInteriorArea = area;
+                    bestInterior = sc;
+                }
+            }
+        }
+
+        InteriorPrototype.SurfaceClassifier chosen = bestInterior ?? bestAny;
+        Rect floorRect = chosen != null ? ResolveFloorRect(chosen) : new Rect(-4f, -3f, 8f, 6f);
+        float floorElev = chosen != null ? chosen.elevation : 0f;
+
+        float spawnY = floorElev + 0.02f;
+        Vector3 centerCandidate = (floorRect.width > 0.01f && floorRect.height > 0.01f)
+            ? new Vector3(floorRect.center.x, spawnY, floorRect.center.y)
+            : new Vector3(0f, spawnY, 0f);
+
+        Vector3 chosenPos = centerCandidate;
+        if (!IsSpawnPointClear(centerCandidate))
+        {
+            float margin = ccRadius + 0.10f;
+            float maxRadius = Mathf.Max(4.0f, Mathf.Max(floorRect.width, floorRect.height) * 0.65f);
+            bool found = false;
+
+            for (float r = 0.4f; r <= maxRadius && !found; r += 0.4f)
+            {
+                for (int i = 0; i < 8; i++)
+                {
+                    float rad = i * 45f * Mathf.Deg2Rad;
+                    float cx = centerCandidate.x + Mathf.Cos(rad) * r;
+                    float cz = centerCandidate.z + Mathf.Sin(rad) * r;
+
+                    if (cx < floorRect.xMin + margin || cx > floorRect.xMax - margin ||
+                        cz < floorRect.yMin + margin || cz > floorRect.yMax - margin)
+                    {
+                        continue;
+                    }
+
+                    Vector3 candidate = new Vector3(cx, spawnY, cz);
+                    if (IsSpawnPointClear(candidate))
+                    {
+                        chosenPos = candidate;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        initialYaw = ComputeInitialYaw(chosenPos, centerCandidate);
+        return chosenPos;
+    }
+
+    private Rect ResolveFloorRect(InteriorPrototype.SurfaceClassifier sc)
+    {
+        if (sc.bounds.width > 0.05f && sc.bounds.height > 0.05f) return sc.bounds;
+        var col = sc.GetComponent<Collider>();
+        if (col != null)
+        {
+            Bounds b = col.bounds;
+            return new Rect(b.min.x, b.min.z, b.size.x, b.size.z);
+        }
+        return new Rect(-4f, -3f, 8f, 6f);
+    }
+
+    private static bool IsExteriorFloor(InteriorPrototype.SurfaceClassifier sc)
+    {
+        if (sc == null) return false;
+        if (ContainsExteriorKeyword(sc.gameObject.name)) return true;
+        if (ContainsExteriorKeyword(sc.surfaceId)) return true;
+        if (sc.transform.parent != null && ContainsExteriorKeyword(sc.transform.parent.name)) return true;
+        return false;
+    }
+
+    private static bool ContainsExteriorKeyword(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        return text.IndexOf("balcony", StringComparison.OrdinalIgnoreCase) >= 0
+            || text.IndexOf("terrace", StringComparison.OrdinalIgnoreCase) >= 0
+            || text.IndexOf("patio", StringComparison.OrdinalIgnoreCase) >= 0
+            || text.IndexOf("balc_area", StringComparison.OrdinalIgnoreCase) >= 0
+            || text.IndexOf("exterior", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    private bool IsSpawnPointClear(Vector3 feetPos)
+    {
+        float checkRadius = ccRadius * 0.95f;
+        Vector3 p0 = feetPos + Vector3.up * (checkRadius + 0.05f);
+        Vector3 p1 = feetPos + Vector3.up * (ccHeight - checkRadius);
+
+        int count = Physics.OverlapCapsuleNonAlloc(
+            p0, p1, checkRadius, overlapBuffer,
+            Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+
+        if (count < overlapBuffer.Length)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (!IsIgnoredSpawnCollider(overlapBuffer[i])) return false;
+            }
+            return true;
+        }
+
+        Collider[] allHits = Physics.OverlapCapsule(
+            p0, p1, checkRadius,
+            Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+
+        for (int i = 0; i < allHits.Length; i++)
+        {
+            if (!IsIgnoredSpawnCollider(allHits[i])) return false;
+        }
+        return true;
+    }
+
+    private bool BelongsToFurnitureItem(Transform t, out bool isFloorCovering)
+    {
+        isFloorCovering = false;
+        if (t == null) return false;
+
+        if (app != null)
+        {
+            var items = app.GetAllItems();
+            if (items != null)
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    var it = items[i];
+                    if (it == null || it.root == null) continue;
+                    if (t == it.root.transform || t.IsChildOf(it.root.transform))
+                    {
+                        isFloorCovering = it.data != null && InteriorPrototype.IsFloorCovering(it.data.kind);
+                        return true;
+                    }
+                }
+            }
+        }
+
+        Transform cur = t;
+        while (cur != null && cur != transform)
+        {
+            var sc = cur.GetComponent<InteriorPrototype.SurfaceClassifier>();
+            if (sc != null && sc.category == InteriorPrototype.SurfaceCategory.Furniture)
+            {
+                isFloorCovering = InteriorPrototype.IsFloorCovering(cur.name);
+                return true;
+            }
+            if (InteriorPrototype.IsFloorCovering(cur.name))
+            {
+                isFloorCovering = true;
+                return true;
+            }
+            cur = cur.parent;
+        }
+
+        return false;
+    }
+
+    private bool IsIgnoredSpawnCollider(Collider col)
+    {
+        if (col == null || !col.enabled) return true;
+        if (playerObj != null && (col.gameObject == playerObj || col.transform.IsChildOf(playerObj.transform)))
+            return true;
+
+        // Check placed furniture items FIRST: InteriorPrototype.Box() defaults child
+        // furniture sub-meshes to SurfaceCategory.Floor, so we must never ignore them
+        // unless the item is a floor covering (Carpet / Round carpet / Runner rug).
+        if (BelongsToFurnitureItem(col.transform, out bool isFloorCovering))
+        {
+            return isFloorCovering;
+        }
+
+        var classifier = col.GetComponent<InteriorPrototype.SurfaceClassifier>()
+            ?? col.GetComponentInParent<InteriorPrototype.SurfaceClassifier>();
+
+        if (classifier != null)
+        {
+            if (classifier.category == InteriorPrototype.SurfaceCategory.Floor
+                || classifier.category == InteriorPrototype.SurfaceCategory.Ceiling
+                || classifier.category == InteriorPrototype.SurfaceCategory.Preview)
+            {
+                return true;
+            }
+        }
+
+        string colName = col.gameObject.name;
+        if (colName == "Floor"
+            || colName.StartsWith("Floor_", StringComparison.OrdinalIgnoreCase)
+            || colName == "BalconySlab")
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private float ComputeInitialYaw(Vector3 spawnPos, Vector3 roomCenter)
+    {
+        if (TryFindPrimaryWindowPosition(out Vector3 winPos))
+        {
+            Vector3 toWin = winPos - spawnPos;
+            toWin.y = 0f;
+            if (toWin.sqrMagnitude > 0.04f)
+            {
+                return Mathf.Repeat(Mathf.Atan2(toWin.x, toWin.z) * Mathf.Rad2Deg, 360f);
+            }
+        }
+
+        Vector3 toCenter = roomCenter - spawnPos;
+        toCenter.y = 0f;
+        if (toCenter.sqrMagnitude > 0.04f)
+        {
+            return Mathf.Repeat(Mathf.Atan2(toCenter.x, toCenter.z) * Mathf.Rad2Deg, 360f);
+        }
+
+        return 0f;
+    }
+
+    private bool TryFindPrimaryWindowPosition(out Vector3 winPos)
+    {
+        winPos = Vector3.zero;
+        float bestWidth = -1f;
+
+        if (app != null)
+        {
+            var layout = app.GetActiveLayout();
+            if (layout != null && layout.walls != null)
+            {
+                for (int i = 0; i < layout.walls.Count; i++)
+                {
+                    var wall = layout.walls[i];
+                    if (wall == null || wall.openings == null) continue;
+                    Vector2 delta = wall.b - wall.a;
+                    float len = delta.magnitude;
+                    if (len < 0.05f) continue;
+                    Vector2 dir = delta / len;
+
+                    for (int j = 0; j < wall.openings.Count; j++)
+                    {
+                        var o = wall.openings[j];
+                        if (o == null) continue;
+                        if (o.sill > 0.2f && o.width > bestWidth)
+                        {
+                            bestWidth = o.width;
+                            Vector2 p = wall.a + dir * o.center;
+                            winPos = new Vector3(p.x, o.sill + o.height * 0.5f, p.y);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bestWidth > 0f) return true;
+
+        Transform defaultWindow = transform.Find("Window lower frame");
+        if (defaultWindow != null)
+        {
+            winPos = defaultWindow.position;
+            return true;
+        }
+
+        return false;
+    }
+
+    private void Update()
+    {
+        if (!IsActive || cc == null || playerObj == null || !playerObj.activeSelf) return;
+
+        bool typing = IsTypingInUI();
+        bool pointerOverUI = EventSystem.current != null && EventSystem.current.IsPointerOverGameObject();
+
+        // Exit & cursor lock/unlock handling
+        if (IsCursorLocked)
+        {
+            if (Input.GetKeyDown(KeyCode.Tab) || Input.GetKeyDown(KeyCode.Escape))
+            {
+                UnlockCursor();
+            }
+        }
+        else
+        {
+            if (!typing && Input.GetKeyDown(KeyCode.Escape))
+            {
+                app?.ExitWalkthrough();
+                return;
+            }
+
+            if (!pointerOverUI && Input.GetMouseButtonDown(0))
+            {
+                LockCursor();
+            }
+        }
+
+        if (!typing && Time.frameCount > activatedFrame && Input.GetKeyDown(KeyCode.V))
+        {
+            app?.ExitWalkthrough();
+            return;
+        }
+
+        // Pass-through hotkeys (sunlight & artificial lights)
+        if (!typing)
+        {
+            HandlePassThroughHotkeys();
+        }
+
+        // Dual mouse-look (pointer lock OR right-drag while unlocked)
+        HandleMouseLook(pointerOverUI);
+
+        // WASD / Arrow movement + gravity
+        HandleMovement(typing);
+    }
+
+    private void LateUpdate()
+    {
+        if (!IsActive) return;
+        SyncCameraTransform();
+    }
+
+    private void HandlePassThroughHotkeys()
+    {
+        CacheSiblingControllers();
+
+        if (sun != null)
+        {
+            if (Input.GetKeyDown(KeyCode.LeftBracket))
+            {
+                sun.StepTimeMinutes(-30f);
+            }
+            else if (Input.GetKeyDown(KeyCode.RightBracket))
+            {
+                sun.StepTimeMinutes(30f);
+            }
+
+            if (Input.GetKeyDown(KeyCode.T))
+            {
+                sun.ToggleAnimation(!sun.IsAnimating);
+            }
+        }
+
+        if (lighting != null && Input.GetKeyDown(KeyCode.L))
+        {
+            lighting.ToggleMasterLights();
+        }
+    }
+
+    private void HandleMouseLook(bool pointerOverUI)
+    {
+        if (IsCursorLocked)
+        {
+            rightDragging = false;
+            ApplyMouseDelta();
+            return;
+        }
+
+        if (Input.GetMouseButtonDown(1) && !pointerOverUI)
+        {
+            rightDragging = true;
+        }
+        if (!Input.GetMouseButton(1))
+        {
+            rightDragging = false;
+        }
+
+        if (rightDragging)
+        {
+            ApplyMouseDelta();
+        }
+    }
+
+    private void ApplyMouseDelta()
+    {
+        float mx = Input.GetAxis("Mouse X") * mouseSensitivity;
+        float my = Input.GetAxis("Mouse Y") * mouseSensitivity;
+        if (!float.IsFinite(mx)) mx = 0f;
+        if (!float.IsFinite(my)) my = 0f;
+
+        yaw = Mathf.Repeat(yaw + mx, 360f);
+        pitch = Mathf.Clamp(pitch - my, minPitch, maxPitch);
+    }
+
+    private void HandleMovement(bool typing)
+    {
+        Vector3 horizontalMove = Vector3.zero;
+
+        if (!typing)
+        {
+            float h = 0f;
+            float v = 0f;
+            if (Input.GetKey(KeyCode.D) || Input.GetKey(KeyCode.RightArrow)) h += 1f;
+            if (Input.GetKey(KeyCode.A) || Input.GetKey(KeyCode.LeftArrow)) h -= 1f;
+            if (Input.GetKey(KeyCode.W) || Input.GetKey(KeyCode.UpArrow)) v += 1f;
+            if (Input.GetKey(KeyCode.S) || Input.GetKey(KeyCode.DownArrow)) v -= 1f;
+
+            Vector3 inputDir = new Vector3(h, 0f, v);
+            if (inputDir.sqrMagnitude > 1f) inputDir.Normalize();
+
+            float speed = walkSpeed;
+            if (Input.GetKey(KeyCode.LeftShift)) speed = sprintSpeed;
+            else if (Input.GetKey(KeyCode.LeftControl)) speed = slowSpeed;
+
+            Vector3 worldDir = Quaternion.Euler(0f, yaw, 0f) * inputDir;
+            horizontalMove = worldDir * speed;
+        }
+
+        if (cc.isGrounded && verticalVelocity < 0f)
+        {
+            verticalVelocity = -1.5f;
+        }
+        verticalVelocity = Mathf.Max(verticalVelocity + gravity * Time.deltaTime, -20f);
+
+        Vector3 motion = (horizontalMove + Vector3.up * verticalVelocity) * Time.deltaTime;
+        cc.Move(motion);
+
+        if (cc.isGrounded && playerObj.transform.position.y > -2f)
+        {
+            lastSafePosition = playerObj.transform.position;
+        }
+
+        if (playerObj.transform.position.y < killFloorY)
+        {
+            TeleportTo(lastSafePosition, yaw, pitch);
+        }
+    }
+
+    private void SyncCameraTransform()
+    {
+        if (!IsActive || activeCam == null || playerObj == null) return;
+        activeCam.transform.position = playerObj.transform.position + Vector3.up * eyeHeight;
+        activeCam.transform.rotation = Quaternion.Euler(pitch, yaw, 0f);
+    }
+
+    private static void LockCursor()
+    {
+        Cursor.lockState = CursorLockMode.Locked;
+        Cursor.visible = false;
+    }
+
+    private static void UnlockCursor()
+    {
+        Cursor.lockState = CursorLockMode.None;
+        Cursor.visible = true;
+    }
+
+    private static bool IsTypingInUI()
+    {
+        if (EventSystem.current == null) return false;
+        GameObject selected = EventSystem.current.currentSelectedGameObject;
+        if (selected == null) return false;
+        return selected.GetComponent("InputField") != null
+            || selected.GetComponent("TMP_InputField") != null;
+    }
+
+    private void OnDisable()
+    {
+        if (IsActive || IsCursorLocked) UnlockCursor();
+    }
+
+    private void OnDestroy()
+    {
+        if (IsActive || IsCursorLocked) UnlockCursor();
+        if (playerObj != null) Destroy(playerObj);
+    }
+}
+
+```
+
+---
+
+## 6. Assets/Scripts/LightingAtmosphereController.cs
+```csharp
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+/// <summary>
+/// Headless MonoBehaviour controlling master indoor artificial lighting (power, dimmer,
+/// Kelvin presets, emissive lamp fixtures, dusk/night interior ambient safeguard)
+/// and the India-tuned tropical light-neutral palette + HSV shade/intensity adjuster.
+/// </summary>
+public class LightingAtmosphereController : MonoBehaviour
+{
+    public readonly struct PaletteSwatch
+    {
+        public readonly string name;
+        public readonly Color color;
+
+        public PaletteSwatch(string name, Color color)
+        {
+            this.name = name;
+            this.color = color;
+        }
+    }
+
+    public static readonly PaletteSwatch[] TropicalSwatches =
+    {
+        new PaletteSwatch("Warm Alabaster",    Hex(0xF5, 0xF1, 0xE8)),
+        new PaletteSwatch("Soft Beige",        Hex(0xE6, 0xDA, 0xC8)),
+        new PaletteSwatch("Sandstone Neutral", Hex(0xD8, 0xC7, 0xB2)),
+        new PaletteSwatch("Light Earth Brown", Hex(0xB8, 0x9F, 0x86)),
+        new PaletteSwatch("Muted Terracotta",  Hex(0xC9, 0x7E, 0x63)),
+        new PaletteSwatch("Pastel Sage",       Hex(0xC7, 0xD3, 0xC5)),
+        new PaletteSwatch("Mist Pastel Blue",  Hex(0xC9, 0xD7, 0xDF)),
+        new PaletteSwatch("Warm Clay White",   Hex(0xEA, 0xE6, 0xDF))
+    };
+
+    public static readonly Color[] TropicalPaletteColors =
+    {
+        Hex(0xF5, 0xF1, 0xE8), // Warm Alabaster
+        Hex(0xE6, 0xDA, 0xC8), // Soft Beige
+        Hex(0xD8, 0xC7, 0xB2), // Sandstone Neutral
+        Hex(0xB8, 0x9F, 0x86), // Light Earth Brown
+        Hex(0xC9, 0x7E, 0x63), // Muted Terracotta
+        Hex(0xC7, 0xD3, 0xC5), // Pastel Sage
+        Hex(0xC9, 0xD7, 0xDF), // Mist Pastel Blue
+        Hex(0xEA, 0xE6, 0xDF)  // Warm Clay White
+    };
+
+    const float MinKelvin = 2200f;
+    const float MaxKelvin = 6500f;
+    const float MinMultiplier = 0f;
+    const float MaxMultiplier = 2f;
+    const float MinLightnessOffset = -0.25f;
+    const float MaxLightnessOffset = 0.25f;
+    const float MinSaturationScale = 0.4f;
+    const float MaxSaturationScale = 1.4f;
+    const float FixtureEmissionMultiplier = 1.4f;
+    const float DuskElevationThresholdDeg = 5f;
+    const float NightElevationFloorDeg = -2f;
+    const float DuskAmbientBounceFloor = 0.14f;
+
+    static readonly int EmissionColorId = Shader.PropertyToID("_EmissionColor");
+
+    public event Action OnLightingChanged;
+
+    public bool MasterLightsOn { get; private set; } = true;
+    public float GlobalLightMultiplier { get; private set; } = 1.0f;
+    public float ColorTemperatureKelvin { get; private set; } = 3200f;
+    public string ActivePreset { get; private set; } = "Warm2700K";
+
+    public float LightnessOffset { get; private set; }
+    public float SaturationScale { get; private set; } = 1f;
+
+    InteriorPrototype app;
+    SunlightController sunController;
+    bool subscribedToSun;
+    bool hasSunResult;
+    SolarMath.SolarResult lastSunResult;
+    Color baseSunAmbient;
+    bool ambientBoostActive;
+
+    void Awake()
+    {
+        ResolveReferences();
+    }
+
+    void OnEnable()
+    {
+        ResolveReferences();
+        EnsureSunSubscription();
+    }
+
+    void Start()
+    {
+        ResolveReferences();
+        EnsureSunSubscription();
+        SyncInitialSunState();
+        RefreshAllLamps();
+    }
+
+    void OnDisable()
+    {
+        UnsubscribeSun();
+    }
+
+    void OnDestroy()
+    {
+        UnsubscribeSun();
+    }
+
+    public void SetMasterLightsOn(bool on)
+    {
+        MasterLightsOn = on;
+        RefreshAllLamps();
+        OnLightingChanged?.Invoke();
+    }
+
+    public void ToggleMasterLights()
+    {
+        SetMasterLightsOn(!MasterLightsOn);
+    }
+
+    public void SetGlobalLightMultiplier(float multiplier)
+    {
+        if (!float.IsFinite(multiplier)) return;
+        GlobalLightMultiplier = Mathf.Clamp(multiplier, MinMultiplier, MaxMultiplier);
+        ActivePreset = "Custom";
+        RefreshAllLamps();
+        OnLightingChanged?.Invoke();
+    }
+
+    public void SetColorTemperatureKelvin(float kelvin)
+    {
+        if (!float.IsFinite(kelvin)) return;
+        ColorTemperatureKelvin = Mathf.Clamp(kelvin, MinKelvin, MaxKelvin);
+        ActivePreset = "Custom";
+        RefreshAllLamps();
+        OnLightingChanged?.Invoke();
+    }
+
+    public void SetLightingPreset(string preset)
+    {
+        if (string.IsNullOrWhiteSpace(preset)) return;
+
+        switch (preset.Trim().ToLowerInvariant())
+        {
+            case "warm2700k":
+                ColorTemperatureKelvin = 2700f;
+                GlobalLightMultiplier = 1.0f;
+                ActivePreset = "Warm2700K";
+                break;
+            case "neutral4000k":
+                ColorTemperatureKelvin = 4000f;
+                GlobalLightMultiplier = 1.05f;
+                ActivePreset = "Neutral4000K";
+                break;
+            case "daylight6000k":
+                ColorTemperatureKelvin = 6000f;
+                GlobalLightMultiplier = 1.15f;
+                ActivePreset = "Daylight6000K";
+                break;
+            case "eveningcozy":
+                ColorTemperatureKelvin = 2700f;
+                GlobalLightMultiplier = 0.75f;
+                ActivePreset = "EveningCozy";
+                break;
+            default:
+                return;
+        }
+
+        RefreshAllLamps();
+        OnLightingChanged?.Invoke();
+    }
+
+    public void CycleKelvinPreset()
+    {
+        if (string.Equals(ActivePreset, "Warm2700K", StringComparison.OrdinalIgnoreCase))
+        {
+            SetLightingPreset("Neutral4000K");
+        }
+        else if (string.Equals(ActivePreset, "Neutral4000K", StringComparison.OrdinalIgnoreCase))
+        {
+            SetLightingPreset("Daylight6000K");
+        }
+        else
+        {
+            SetLightingPreset("Warm2700K");
+        }
+    }
+
+    public void RefreshAllLamps()
+    {
+        ResolveReferences();
+        EnsureSunSubscription();
+        SyncInitialSunState();
+
+        Color lampColor = Mathf.CorrelatedColorTemperatureToRGB(ColorTemperatureKelvin);
+        int activeLampCount = 0;
+
+        IReadOnlyList<InteriorPrototype.Item> items = app != null ? app.GetAllItems() : null;
+        if (items != null)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                InteriorPrototype.Item it = items[i];
+                if (it == null || it.data == null || it.light == null) continue;
+
+                bool active = MasterLightsOn && it.data.enabled;
+                it.light.enabled = active;
+                it.light.intensity = it.data.intensity * GlobalLightMultiplier;
+                it.light.color = lampColor;
+                it.light.range = it.data.range;
+
+                if (active) activeLampCount++;
+
+                UpdateFixtureEmission(it.root, active, lampColor);
+            }
+        }
+
+        ApplyDuskAmbientSafeguard(activeLampCount, lampColor);
+    }
+
+    public static Color AdjustColorShade(Color baseColor, float lightnessOffset, float saturationScale)
+    {
+        float clampedLightness = float.IsFinite(lightnessOffset)
+            ? Mathf.Clamp(lightnessOffset, MinLightnessOffset, MaxLightnessOffset)
+            : 0f;
+        float clampedSaturation = float.IsFinite(saturationScale)
+            ? Mathf.Clamp(saturationScale, MinSaturationScale, MaxSaturationScale)
+            : 1f;
+
+        Color.RGBToHSV(baseColor, out float h, out float s, out float v);
+        s = Mathf.Clamp01(s * clampedSaturation);
+        v = Mathf.Clamp01(v + clampedLightness);
+
+        Color adjusted = Color.HSVToRGB(h, s, v);
+        adjusted.a = baseColor.a;
+        return adjusted;
+    }
+
+    public void SetShadeAdjustments(float lightnessOffset, float saturationScale)
+    {
+        if (float.IsFinite(lightnessOffset))
+        {
+            LightnessOffset = Mathf.Clamp(lightnessOffset, MinLightnessOffset, MaxLightnessOffset);
+        }
+        if (float.IsFinite(saturationScale))
+        {
+            SaturationScale = Mathf.Clamp(saturationScale, MinSaturationScale, MaxSaturationScale);
+        }
+        OnLightingChanged?.Invoke();
+    }
+
+    public void ResetShadeAdjustments()
+    {
+        LightnessOffset = 0f;
+        SaturationScale = 1f;
+        OnLightingChanged?.Invoke();
+    }
+
+    public Color GetAdjustedColor(Color baseColor)
+    {
+        return AdjustColorShade(baseColor, LightnessOffset, SaturationScale);
+    }
+
+    void ResolveReferences()
+    {
+        if (app == null)
+        {
+            app = GetComponent<InteriorPrototype>();
+            if (app == null) app = FindAnyObjectByType<InteriorPrototype>();
+        }
+
+        if (sunController == null)
+        {
+            sunController = GetComponent<SunlightController>();
+            if (sunController == null) sunController = FindAnyObjectByType<SunlightController>();
+        }
+    }
+
+    void EnsureSunSubscription()
+    {
+        if (subscribedToSun || sunController == null) return;
+        sunController.OnSunUpdated += HandleSunUpdated;
+        subscribedToSun = true;
+    }
+
+    void UnsubscribeSun()
+    {
+        if (!subscribedToSun) return;
+        if (sunController != null)
+        {
+            sunController.OnSunUpdated -= HandleSunUpdated;
+        }
+        subscribedToSun = false;
+    }
+
+    void SyncInitialSunState()
+    {
+        if (hasSunResult || sunController == null) return;
+        lastSunResult = sunController.CurrentSun;
+        hasSunResult = true;
+        baseSunAmbient = RenderSettings.ambientLight;
+    }
+
+    void HandleSunUpdated(SolarMath.SolarResult sun)
+    {
+        lastSunResult = sun;
+        hasSunResult = true;
+        baseSunAmbient = RenderSettings.ambientLight;
+        ambientBoostActive = false;
+
+        Color lampColor = Mathf.CorrelatedColorTemperatureToRGB(ColorTemperatureKelvin);
+        int activeLampCount = CountActiveLamps();
+        ApplyDuskAmbientSafeguard(activeLampCount, lampColor);
+    }
+
+    int CountActiveLamps()
+    {
+        if (!MasterLightsOn) return 0;
+        IReadOnlyList<InteriorPrototype.Item> items = app != null ? app.GetAllItems() : null;
+        if (items == null) return 0;
+
+        int count = 0;
+        for (int i = 0; i < items.Count; i++)
+        {
+            InteriorPrototype.Item it = items[i];
+            if (it != null && it.data != null && it.light != null && it.data.enabled)
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    void ApplyDuskAmbientSafeguard(int activeLampCount, Color lampColor)
+    {
+        if (!hasSunResult) return;
+
+        if (lastSunResult.elevationDeg < DuskElevationThresholdDeg && MasterLightsOn && activeLampCount > 0)
+        {
+            float duskFactor = Mathf.Clamp01(Mathf.InverseLerp(
+                DuskElevationThresholdDeg,
+                NightElevationFloorDeg,
+                lastSunResult.elevationDeg));
+            Color warmFloor = lampColor * (DuskAmbientBounceFloor * duskFactor);
+            Color blended = new Color(
+                Mathf.Max(baseSunAmbient.r, warmFloor.r),
+                Mathf.Max(baseSunAmbient.g, warmFloor.g),
+                Mathf.Max(baseSunAmbient.b, warmFloor.b),
+                1f);
+
+            RenderSettings.ambientMode = AmbientMode.Flat;
+            RenderSettings.ambientLight = blended;
+            ambientBoostActive = true;
+        }
+        else if (ambientBoostActive)
+        {
+            RenderSettings.ambientMode = AmbientMode.Flat;
+            RenderSettings.ambientLight = baseSunAmbient;
+            ambientBoostActive = false;
+        }
+    }
+
+    static void UpdateFixtureEmission(GameObject root, bool active, Color lampColor)
+    {
+        if (root == null) return;
+        Transform fixture = root.transform.Find("Fixture");
+        if (fixture == null) return;
+        if (!fixture.TryGetComponent<Renderer>(out Renderer rend)) return;
+
+        Material mat = rend.sharedMaterial;
+        if (mat == null) return;
+
+        if (active)
+        {
+            mat.EnableKeyword("_EMISSION");
+            mat.SetColor(EmissionColorId, lampColor * FixtureEmissionMultiplier);
+        }
+        else
+        {
+            mat.DisableKeyword("_EMISSION");
+            mat.SetColor(EmissionColorId, Color.black);
+        }
+    }
+
+    static Color Hex(byte r, byte g, byte b) => new Color(r / 255f, g / 255f, b / 255f, 1f);
+}
+
+```
+
+---
+
+## 7. Assets/Scripts/EditorUIManager.cs
 ```csharp
 using System;
 using System.Collections.Generic;
@@ -3036,9 +4314,20 @@ public class EditorUIManager : MonoBehaviour
     Text toastText;
     float toastTimer;
 
-    // Palette swatches
+    // Palette swatches & temporary Phase 2 shade controls
     Image[] paletteSwatches;
     Button paintWallButton;
+    Image shadePreviewSwatch;
+    Text shadePreviewLabel;
+    Slider shadeLightnessSlider;
+    Text shadeLightnessValue;
+    Slider shadeSaturationSlider;
+    Text shadeSaturationValue;
+
+    // Minimal temporary Phase 2 Walkthrough HUD bar
+    RectTransform walkthroughHudBar;
+    Text walkthroughLightsBtnLabel;
+    Text walkthroughKelvinBtnLabel;
 
     // High-contrast, sharp color theme
     static readonly Color BgTopBar = new Color(0.08f, 0.10f, 0.14f, 0.98f);
@@ -3068,6 +4357,11 @@ public class EditorUIManager : MonoBehaviour
     {
         EnsureEventSystem();
         BuildCanvasUI();
+        if (app != null)
+        {
+            app.OnCameraModeChanged += OnCameraModeChanged;
+            OnCameraModeChanged(app.CurrentCameraMode);
+        }
     }
 
     void EnsureEventSystem()
@@ -3101,6 +4395,7 @@ public class EditorUIManager : MonoBehaviour
         BuildBottomCatalogTray();
         BuildBottomHelpBar();
         BuildToastBanner();
+        BuildWalkthroughHudBar();
 
         SetMode(Mode.Decorate);
     }
@@ -3196,6 +4491,13 @@ public class EditorUIManager : MonoBehaviour
         addTopBtn("🌐 View", () => app.SetTopDownView(!app.GetTopDownView()), 70);
         addTopBtn("🎯 Reset", () => app.ResetCameraView(), 70);
         addTopBtn("🏢 Walls", () => app.SetWallsVisible(!app.GetWallsVisible()), 72);
+        var walkBtn = CreateButton("Btn_Walkthrough", top.transform, "Walkthrough (V)", () => app.ToggleWalkthrough(), ButtonActive, 12);
+        var wbrt = walkBtn.GetComponent<RectTransform>();
+        wbrt.anchorMin = new Vector2(0, 0.5f); wbrt.anchorMax = new Vector2(0, 0.5f);
+        wbrt.pivot = new Vector2(0, 0.5f);
+        wbrt.anchoredPosition = new Vector2(x, 0);
+        wbrt.sizeDelta = new Vector2(114, 36);
+        x += 120;
 
         // Snapping Toolbar on Right (anchored to top-right)
         var snapContainer = CreatePanel("SnappingBar", top.transform, Color.clear);
@@ -3385,21 +4687,102 @@ public class EditorUIManager : MonoBehaviour
         mh.rectTransform.anchoredPosition = new Vector2(0, -16);
         mh.rectTransform.sizeDelta = new Vector2(190, 24);
 
+        var swatches = LightingAtmosphereController.TropicalSwatches;
         var pal = app.GetPaletteColors();
         paletteSwatches = new Image[pal.Length];
         for (int i = 0; i < pal.Length; i++)
         {
             var c = pal[i];
-            float px = -54 + (i % 3) * 54;
-            float py = -54 - (i / 3) * 48;
-            var b = CreateButton("Color_" + i, matObj.transform, "", () => { app.SetCurrentActiveColor(c); ShowToast("Active color selected."); }, c);
+            string swatchName = i < swatches.Length ? swatches[i].name : ("Color " + (i + 1));
+            float px = -69 + (i % 4) * 46;
+            float py = -50 - (i / 4) * 42;
+            var b = CreateButton("Color_" + i, matObj.transform, "", () =>
+            {
+                app.SetCurrentActiveColor(c);
+                UpdateShadePreviewUI();
+                ShowToast("Selected: " + swatchName);
+            }, c);
             var rtb = b.GetComponent<RectTransform>();
             rtb.anchorMin = new Vector2(0.5f, 1); rtb.anchorMax = new Vector2(0.5f, 1);
             rtb.pivot = new Vector2(0.5f, 1);
             rtb.anchoredPosition = new Vector2(px, py);
-            rtb.sizeDelta = new Vector2(46, 40);
+            rtb.sizeDelta = new Vector2(40, 36);
             paletteSwatches[i] = b.GetComponent<Image>();
         }
+
+        // Live shade preview swatch + temporary Phase 2 HSV shade sliders
+        var previewObj = CreatePanel("ShadePreviewSwatch", matObj.transform, app.GetAdjustedActiveColor());
+        shadePreviewSwatch = previewObj.GetComponent<Image>();
+        var pvrt = previewObj.GetComponent<RectTransform>();
+        pvrt.anchorMin = new Vector2(0.5f, 1); pvrt.anchorMax = new Vector2(0.5f, 1);
+        pvrt.pivot = new Vector2(0.5f, 1);
+        pvrt.anchoredPosition = new Vector2(0, -140);
+        pvrt.sizeDelta = new Vector2(180, 24);
+
+        shadePreviewLabel = CreateText("ShadePreviewLabel", previewObj.transform, "PREVIEW", 11, TextAnchor.MiddleCenter, new Color(0.12f, 0.14f, 0.18f, 1f), FontStyle.Bold);
+        var pvlrt = shadePreviewLabel.rectTransform;
+        pvlrt.anchorMin = Vector2.zero; pvlrt.anchorMax = Vector2.one;
+        pvlrt.sizeDelta = Vector2.zero;
+
+        var shadeLbl = CreateText("ShadeLightnessLbl", matObj.transform, "Shade (Light/Dark)", 11, TextAnchor.MiddleLeft, TextMuted);
+        shadeLbl.rectTransform.anchorMin = new Vector2(0.5f, 1); shadeLbl.rectTransform.anchorMax = new Vector2(0.5f, 1);
+        shadeLbl.rectTransform.pivot = new Vector2(0.5f, 1);
+        shadeLbl.rectTransform.anchoredPosition = new Vector2(-24, -170);
+        shadeLbl.rectTransform.sizeDelta = new Vector2(132, 16);
+
+        shadeLightnessValue = CreateText("ShadeLightnessVal", matObj.transform, "+0.00", 11, TextAnchor.MiddleRight, TextWhite, FontStyle.Bold);
+        shadeLightnessValue.rectTransform.anchorMin = new Vector2(0.5f, 1); shadeLightnessValue.rectTransform.anchorMax = new Vector2(0.5f, 1);
+        shadeLightnessValue.rectTransform.pivot = new Vector2(0.5f, 1);
+        shadeLightnessValue.rectTransform.anchoredPosition = new Vector2(66, -170);
+        shadeLightnessValue.rectTransform.sizeDelta = new Vector2(48, 16);
+
+        shadeLightnessSlider = CreateSlider("ShadeLightnessSlider", matObj.transform, -0.25f, 0.25f, 0f, (val) =>
+        {
+            var lc = app.GetLightingController();
+            if (lc != null) lc.SetShadeAdjustments(val, lc.SaturationScale);
+            UpdateShadePreviewUI();
+        });
+        var slsRt = shadeLightnessSlider.GetComponent<RectTransform>();
+        slsRt.anchorMin = new Vector2(0.5f, 1); slsRt.anchorMax = new Vector2(0.5f, 1);
+        slsRt.pivot = new Vector2(0.5f, 1);
+        slsRt.anchoredPosition = new Vector2(0, -190);
+        slsRt.sizeDelta = new Vector2(180, 18);
+
+        var satLbl = CreateText("ShadeSatLbl", matObj.transform, "Intensity (Saturation)", 11, TextAnchor.MiddleLeft, TextMuted);
+        satLbl.rectTransform.anchorMin = new Vector2(0.5f, 1); satLbl.rectTransform.anchorMax = new Vector2(0.5f, 1);
+        satLbl.rectTransform.pivot = new Vector2(0.5f, 1);
+        satLbl.rectTransform.anchoredPosition = new Vector2(-24, -214);
+        satLbl.rectTransform.sizeDelta = new Vector2(132, 16);
+
+        shadeSaturationValue = CreateText("ShadeSatVal", matObj.transform, "1.00x", 11, TextAnchor.MiddleRight, TextWhite, FontStyle.Bold);
+        shadeSaturationValue.rectTransform.anchorMin = new Vector2(0.5f, 1); shadeSaturationValue.rectTransform.anchorMax = new Vector2(0.5f, 1);
+        shadeSaturationValue.rectTransform.pivot = new Vector2(0.5f, 1);
+        shadeSaturationValue.rectTransform.anchoredPosition = new Vector2(66, -214);
+        shadeSaturationValue.rectTransform.sizeDelta = new Vector2(48, 16);
+
+        shadeSaturationSlider = CreateSlider("ShadeSaturationSlider", matObj.transform, 0.4f, 1.4f, 1.0f, (val) =>
+        {
+            var lc = app.GetLightingController();
+            if (lc != null) lc.SetShadeAdjustments(lc.LightnessOffset, val);
+            UpdateShadePreviewUI();
+        });
+        var sssRt = shadeSaturationSlider.GetComponent<RectTransform>();
+        sssRt.anchorMin = new Vector2(0.5f, 1); sssRt.anchorMax = new Vector2(0.5f, 1);
+        sssRt.pivot = new Vector2(0.5f, 1);
+        sssRt.anchoredPosition = new Vector2(0, -234);
+        sssRt.sizeDelta = new Vector2(180, 18);
+
+        var resetShadeBtn = CreateButton("ResetShadeBtn", matObj.transform, "Reset Shade", () =>
+        {
+            var lc = app.GetLightingController();
+            if (lc != null) lc.ResetShadeAdjustments();
+            UpdateShadePreviewUI();
+        }, ButtonNormal, 11);
+        var rsbrt = resetShadeBtn.GetComponent<RectTransform>();
+        rsbrt.anchorMin = new Vector2(0.5f, 1); rsbrt.anchorMax = new Vector2(0.5f, 1);
+        rsbrt.pivot = new Vector2(0.5f, 1);
+        rsbrt.anchoredPosition = new Vector2(0, -258);
+        rsbrt.sizeDelta = new Vector2(180, 26);
 
         paintWallButton = CreateButton("PaintWallBtn", matObj.transform, "🖌️ Paint Wall Faces", () =>
         {
@@ -3409,13 +4792,15 @@ public class EditorUIManager : MonoBehaviour
         var pwrt = paintWallButton.GetComponent<RectTransform>();
         pwrt.anchorMin = new Vector2(0.5f, 1); pwrt.anchorMax = new Vector2(0.5f, 1);
         pwrt.pivot = new Vector2(0.5f, 1);
-        pwrt.anchoredPosition = new Vector2(0, -160); pwrt.sizeDelta = new Vector2(180, 42);
+        pwrt.anchoredPosition = new Vector2(0, -296); pwrt.sizeDelta = new Vector2(180, 42);
 
         var impBtn = CreateButton("ImportOldDeco", matObj.transform, "📂 Import Old Deco", () => { app.SendMessage("Load"); ShowToast("Imported legacy decoration file."); }, ButtonNormal, 13);
         var imprt = impBtn.GetComponent<RectTransform>();
         imprt.anchorMin = new Vector2(0.5f, 1); imprt.anchorMax = new Vector2(0.5f, 1);
         imprt.pivot = new Vector2(0.5f, 1);
-        imprt.anchoredPosition = new Vector2(0, -212); imprt.sizeDelta = new Vector2(180, 38);
+        imprt.anchoredPosition = new Vector2(0, -348); imprt.sizeDelta = new Vector2(180, 38);
+
+        UpdateShadePreviewUI();
     }
 
     void BuildInspectorPanel()
@@ -4094,10 +5479,104 @@ public class EditorUIManager : MonoBehaviour
 
     void OnDestroy()
     {
+        if (app != null) app.OnCameraModeChanged -= OnCameraModeChanged;
         CloseCatalogTray();
         if (previewStageRoot != null) Destroy(previewStageRoot);
     }
     #endregion
+
+    void UpdateShadePreviewUI()
+    {
+        if (app == null) return;
+        Color adjusted = app.GetAdjustedActiveColor();
+        if (shadePreviewSwatch != null) shadePreviewSwatch.color = adjusted;
+        if (shadePreviewLabel != null)
+        {
+            float lum = 0.299f * adjusted.r + 0.587f * adjusted.g + 0.114f * adjusted.b;
+            shadePreviewLabel.color = lum > 0.55f ? new Color(0.10f, 0.12f, 0.16f, 1f) : TextWhite;
+            shadePreviewLabel.text = "#" + ColorUtility.ToHtmlStringRGB(adjusted);
+        }
+        var lc = app.GetLightingController();
+        if (lc != null)
+        {
+            if (shadeLightnessSlider != null) shadeLightnessSlider.SetValueWithoutNotify(lc.LightnessOffset);
+            if (shadeLightnessValue != null) shadeLightnessValue.text = string.Format("{0:+0.00;-0.00;+0.00}", lc.LightnessOffset);
+            if (shadeSaturationSlider != null) shadeSaturationSlider.SetValueWithoutNotify(lc.SaturationScale);
+            if (shadeSaturationValue != null) shadeSaturationValue.text = string.Format("{0:0.00}x", lc.SaturationScale);
+        }
+    }
+
+    void BuildWalkthroughHudBar()
+    {
+        var bar = CreatePanel("WalkthroughHudBar", canvasObj.transform, new Color(0.06f, 0.08f, 0.12f, 0.78f));
+        walkthroughHudBar = bar.GetComponent<RectTransform>();
+        walkthroughHudBar.anchorMin = new Vector2(0.5f, 1);
+        walkthroughHudBar.anchorMax = new Vector2(0.5f, 1);
+        walkthroughHudBar.pivot = new Vector2(0.5f, 1);
+        walkthroughHudBar.anchoredPosition = new Vector2(0, -10);
+        walkthroughHudBar.sizeDelta = new Vector2(960, 40);
+
+        var hint = CreateText("WalkthroughHint", bar.transform,
+            "WALKTHROUGH | WASD: Walk | Click/Right-Drag: Look | Tab: Free Cursor | [/]: Sun | L: Lights | V / Esc: Exit",
+            11, TextAnchor.MiddleLeft, TextWhite, FontStyle.Normal);
+        var hrt = hint.rectTransform;
+        hrt.anchorMin = new Vector2(0, 0); hrt.anchorMax = new Vector2(1, 1);
+        hrt.offsetMin = new Vector2(12, 0);
+        hrt.offsetMax = new Vector2(-268, 0);
+
+        var lightsBtn = CreateButton("WalkthroughLightsBtn", bar.transform, "Lights: ON", () =>
+        {
+            var lc = app.GetLightingController();
+            if (lc != null)
+            {
+                lc.ToggleMasterLights();
+                app.CommitProjectState();
+            }
+        }, ButtonNormal, 11);
+        var lrt = lightsBtn.GetComponent<RectTransform>();
+        lrt.anchorMin = new Vector2(1, 0.5f); lrt.anchorMax = new Vector2(1, 0.5f);
+        lrt.pivot = new Vector2(1, 0.5f);
+        lrt.anchoredPosition = new Vector2(-176, 0);
+        lrt.sizeDelta = new Vector2(86, 28);
+        walkthroughLightsBtnLabel = lightsBtn.GetComponentInChildren<Text>();
+
+        var kelvinBtn = CreateButton("WalkthroughKelvinBtn", bar.transform, "2700K", () =>
+        {
+            var lc = app.GetLightingController();
+            if (lc != null)
+            {
+                lc.CycleKelvinPreset();
+                app.CommitProjectState();
+            }
+        }, ButtonNormal, 11);
+        var krt = kelvinBtn.GetComponent<RectTransform>();
+        krt.anchorMin = new Vector2(1, 0.5f); krt.anchorMax = new Vector2(1, 0.5f);
+        krt.pivot = new Vector2(1, 0.5f);
+        krt.anchoredPosition = new Vector2(-78, 0);
+        krt.sizeDelta = new Vector2(92, 28);
+        walkthroughKelvinBtnLabel = kelvinBtn.GetComponentInChildren<Text>();
+
+        var exitBtn = CreateButton("WalkthroughExitBtn", bar.transform, "Exit", () => app.ExitWalkthrough(), ButtonDanger, 11);
+        var ert = exitBtn.GetComponent<RectTransform>();
+        ert.anchorMin = new Vector2(1, 0.5f); ert.anchorMax = new Vector2(1, 0.5f);
+        ert.pivot = new Vector2(1, 0.5f);
+        ert.anchoredPosition = new Vector2(-10, 0);
+        ert.sizeDelta = new Vector2(62, 28);
+
+        walkthroughHudBar.gameObject.SetActive(false);
+    }
+
+    void OnCameraModeChanged(InteriorPrototype.CameraMode mode)
+    {
+        bool wt = mode == InteriorPrototype.CameraMode.Walkthrough;
+        if (wt) CloseCatalogTray();
+        if (topBar != null) topBar.gameObject.SetActive(!wt);
+        if (modeSidebar != null) modeSidebar.gameObject.SetActive(!wt);
+        if (modeContent != null) modeContent.gameObject.SetActive(!wt);
+        if (bottomHelpBar != null) bottomHelpBar.gameObject.SetActive(!wt);
+        if (inspectorPanel != null && wt) inspectorPanel.gameObject.SetActive(false);
+        if (walkthroughHudBar != null) walkthroughHudBar.gameObject.SetActive(wt);
+    }
 
     void BuildBottomHelpBar()
     {
@@ -4162,6 +5641,22 @@ public class EditorUIManager : MonoBehaviour
         if (dirtyIndicator != null)
         {
             dirtyIndicator.gameObject.SetActive(app.isDirty);
+        }
+
+        // Walkthrough HUD quick button labels
+        if (app.IsWalkthroughActive)
+        {
+            var lc = app.GetLightingController();
+            if (lc != null)
+            {
+                if (walkthroughLightsBtnLabel != null)
+                    walkthroughLightsBtnLabel.text = lc.MasterLightsOn ? "Lights: ON" : "Lights: OFF";
+                if (walkthroughKelvinBtnLabel != null)
+                    walkthroughKelvinBtnLabel.text = string.Format("{0:F0}K", lc.ColorTemperatureKelvin);
+            }
+            if (inspectorPanel != null && inspectorPanel.gameObject.activeSelf)
+                inspectorPanel.gameObject.SetActive(false);
+            return;
         }
 
         // Paint button active state
@@ -4274,7 +5769,7 @@ public class EditorUIManager : MonoBehaviour
 
     void HandleSunlightDevHotkeys()
     {
-        if (app == null || app.planEditing || IsInputFieldFocused()) return;
+        if (app == null || app.planEditing || app.IsWalkthroughActive || IsInputFieldFocused()) return;
 
         var sun = app.GetComponent<SunlightController>();
         bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
@@ -4321,6 +5816,11 @@ public class EditorUIManager : MonoBehaviour
     void OnGUI()
     {
         if (!showSunDevHud || app == null || app.planEditing) return;
+        if (app.IsWalkthroughActive)
+        {
+            var wt = app.GetWalkthroughController();
+            if (wt != null && wt.IsCursorLocked) return;
+        }
         var sun = app.GetComponent<SunlightController>();
         if (sun == null) return;
 
@@ -4381,7 +5881,7 @@ public class EditorUIManager : MonoBehaviour
 
 ---
 
-## 6. Assets/Scripts/FloorPlanEditor.cs
+## 8. Assets/Scripts/FloorPlanEditor.cs
 ```csharp
 using System;
 using System.Collections.Generic;
@@ -6098,7 +7598,7 @@ public class FloorPlanEditor : MonoBehaviour
 
 ---
 
-## 7. Assets/Editor/SetupPrototypeScene.cs
+## 9. Assets/Editor/SetupPrototypeScene.cs
 ```csharp
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -6168,7 +7668,7 @@ public static class SetupPrototypeScene
 
 ---
 
-## 8. Assets/Editor/Phase1VerifyTools.cs
+## 10. Assets/Editor/Phase1VerifyTools.cs
 ```csharp
 using System;
 using System.Collections.Generic;
@@ -6553,6 +8053,913 @@ public static class Phase1VerifyTools
     }
 
     static bool IsFinite(Vector3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
+}
+
+```
+
+---
+
+## 11. Assets/Editor/Phase2VerifyTools.cs
+```csharp
+using System;
+using System.Collections.Generic;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+public static class Phase2VerifyTools
+{
+    public const string DefaultCity = "Pune";
+    public const int SummerSolsticeDay = 172; // Jun 21
+
+    [MenuItem("Tools/Phase 2/Verify Walkthrough & Lighting")]
+    public static void VerifyWalkthroughAndLighting()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("=== Phase 2 Verification ===");
+
+        if (!Application.isPlaying)
+        {
+            sb.AppendLine("Enter Play Mode to run live Phase 2 Walkthrough, Collision, Lighting, Palette, and Persistence checks.");
+            Debug.Log(sb.ToString());
+            return;
+        }
+
+        sb.AppendLine(RunAllPlayModeChecks());
+        Debug.Log(sb.ToString());
+    }
+
+    public static string RunAllPlayModeChecks()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine(RunCapsuleDimensionCheck());
+        sb.AppendLine(RunModeSwitchAndNoFightCheck());
+        sb.AppendLine(RunUnobstructedSpawnCheck());
+        sb.AppendLine(RunDoorwayAndCollisionCheck());
+        sb.AppendLine(RunSunAndIndoorLightingCheck());
+        sb.AppendLine(RunPaletteShadeAndPersistenceCheck());
+        return sb.ToString();
+    }
+
+    public static string RunCapsuleDimensionCheck()
+    {
+        if (!TryGetRuntime(out _, out _, out var wt, out _, out string err))
+            return "FAIL [Capsule]: " + err;
+
+        var errors = new List<string>();
+        var cc = wt.Character;
+        if (cc == null)
+        {
+            errors.Add("WalkthroughController.Character is null.");
+        }
+        else
+        {
+            float diameter = cc.radius * 2f;
+            if (Mathf.Abs(cc.radius - 0.26f) > 0.001f)
+                errors.Add($"Expected radius 0.26f, got {cc.radius:F3}f.");
+            if (diameter > 0.56f)
+                errors.Add($"Capsule diameter {diameter:F3}m exceeds 0.56m doorway-safe limit.");
+            if (Mathf.Abs(cc.stepOffset - 0.25f) > 0.001f)
+                errors.Add($"Expected stepOffset 0.25f, got {cc.stepOffset:F3}f.");
+            if (Mathf.Abs(cc.height - 1.72f) > 0.01f)
+                errors.Add($"Expected height 1.72f, got {cc.height:F3}f.");
+            if (Mathf.Abs(cc.skinWidth - 0.03f) > 0.005f)
+                errors.Add($"Expected skinWidth 0.03f, got {cc.skinWidth:F3}f.");
+            if (Mathf.Abs(cc.slopeLimit - 45f) > 0.1f)
+                errors.Add($"Expected slopeLimit 45f, got {cc.slopeLimit:F1}f.");
+        }
+
+        float prevEye = wt.EyeHeight;
+        wt.SetEyeHeight(0.5f);
+        if (Mathf.Abs(wt.EyeHeight - WalkthroughController.MinEyeHeight) > 0.001f)
+            errors.Add($"EyeHeight lower clamp failed: got {wt.EyeHeight:F3}.");
+        wt.SetEyeHeight(3.0f);
+        if (Mathf.Abs(wt.EyeHeight - WalkthroughController.MaxEyeHeight) > 0.001f)
+            errors.Add($"EyeHeight upper clamp failed: got {wt.EyeHeight:F3}.");
+        wt.SetEyeHeight(prevEye);
+
+        if (errors.Count > 0)
+            return "FAIL [Capsule]: " + string.Join("; ", errors);
+
+        return $"PASS [Capsule]: radius={cc.radius:F2}m (diameter={cc.radius * 2f:F2}m <= 0.56m), height={cc.height:F2}m, stepOffset={cc.stepOffset:F2}m, eyeHeight={wt.EyeHeight:F2}m.";
+    }
+
+    public static string RunModeSwitchAndNoFightCheck()
+    {
+        if (!TryGetRuntime(out var app, out _, out var wt, out _, out string err))
+            return "FAIL [ModeSwitch]: " + err;
+
+        var errors = new List<string>();
+        var cam = Camera.main;
+        if (cam == null) return "FAIL [ModeSwitch]: Camera.main is null.";
+
+        bool origWalls = app.GetWallsVisible();
+        var origCeiling = app.GetCeilingRenderMode();
+        bool origTopDown = app.GetTopDownView();
+
+        try
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+
+            // Set distinctive prior Orbit state
+            app.SetTopDownView(false);
+            app.SetWallsVisible(false);
+            app.SetCeilingRenderMode(InteriorPrototype.CeilingRenderMode.ShadowsOnly);
+
+            app.EnterWalkthrough();
+
+            if (app.CurrentCameraMode != InteriorPrototype.CameraMode.Walkthrough || !app.IsWalkthroughActive || !wt.IsActive)
+                errors.Add($"EnterWalkthrough did not activate Walkthrough mode (mode={app.CurrentCameraMode}, wt.IsActive={wt.IsActive}).");
+            if (!app.GetWallsVisible())
+                errors.Add("EnterWalkthrough did not force walls visible.");
+            if (app.GetCeilingRenderMode() != InteriorPrototype.CeilingRenderMode.Visible)
+                errors.Add($"EnterWalkthrough did not set ceiling Visible (got {app.GetCeilingRenderMode()}).");
+
+            var ceilings = app.GetCeilingRenderers();
+            if (ceilings != null && ceilings.Count > 0 && (!ceilings[0].enabled || ceilings[0].shadowCastingMode != ShadowCastingMode.On))
+                errors.Add("Ceiling renderer not enabled + ShadowCastingMode.On in Walkthrough.");
+
+            if (cam.orthographic)
+                errors.Add("Camera remained orthographic in Walkthrough.");
+            if (Mathf.Abs(cam.fieldOfView - 65f) > 0.1f)
+                errors.Add($"Expected Walkthrough FOV 65, got {cam.fieldOfView:F1}.");
+
+            // Check editor chrome hidden and WalkthroughHudBar visible
+            var topBar = FindSceneObjectByName("TopBar");
+            var sideBar = FindSceneObjectByName("ModeSidebar");
+            var bottomHelp = FindSceneObjectByName("BottomHelpBar");
+            var wtHud = FindSceneObjectByName("WalkthroughHudBar");
+            if (topBar != null && topBar.activeInHierarchy)
+                errors.Add("TopBar remained visible during Walkthrough.");
+            if (sideBar != null && sideBar.activeInHierarchy)
+                errors.Add("ModeSidebar remained visible during Walkthrough.");
+            if (bottomHelp != null && bottomHelp.activeInHierarchy)
+                errors.Add("BottomHelpBar remained visible during Walkthrough.");
+            if (wtHud == null || !wtHud.activeInHierarchy)
+                errors.Add("WalkthroughHudBar not active during Walkthrough.");
+
+            // Verify Orbit camera does not fight Walkthrough camera
+            Vector3 expectedCamPos = wt.Character.transform.position + Vector3.up * wt.EyeHeight;
+            if (Vector3.Distance(cam.transform.position, expectedCamPos) > 0.05f)
+                errors.Add($"Camera position mismatch in Walkthrough: cam={cam.transform.position}, expected={expectedCamPos}.");
+
+            // Exit Walkthrough and verify exact restoration
+            app.ExitWalkthrough();
+
+            if (app.CurrentCameraMode != InteriorPrototype.CameraMode.Orbit || app.IsWalkthroughActive || wt.IsActive)
+                errors.Add($"ExitWalkthrough did not restore Orbit mode (mode={app.CurrentCameraMode}, wt.IsActive={wt.IsActive}).");
+            if (app.GetWallsVisible())
+                errors.Add("ExitWalkthrough did not restore prior wallsVisible=false.");
+            if (app.GetCeilingRenderMode() != InteriorPrototype.CeilingRenderMode.ShadowsOnly)
+                errors.Add($"ExitWalkthrough did not restore ShadowsOnly ceiling (got {app.GetCeilingRenderMode()}).");
+            if (Mathf.Abs(cam.fieldOfView - 60f) > 0.1f)
+                errors.Add($"ExitWalkthrough did not restore FOV 60 (got {cam.fieldOfView:F1}).");
+            if (topBar != null && !topBar.activeInHierarchy)
+                errors.Add("TopBar was not restored after exiting Walkthrough.");
+            if (wtHud != null && wtHud.activeInHierarchy)
+                errors.Add("WalkthroughHudBar remained visible after exiting Walkthrough.");
+
+            // Verify TopDown mode restoration roundtrip
+            app.SetTopDownView(true);
+            if (app.CurrentCameraMode != InteriorPrototype.CameraMode.TopDown)
+                errors.Add($"SetTopDownView(true) did not set CameraMode.TopDown (got {app.CurrentCameraMode}).");
+            app.EnterWalkthrough();
+            app.ExitWalkthrough();
+            if (app.CurrentCameraMode != InteriorPrototype.CameraMode.TopDown || !app.GetTopDownView())
+                errors.Add($"ExitWalkthrough did not restore TopDown mode (mode={app.CurrentCameraMode}, topDown={app.GetTopDownView()}).");
+        }
+        finally
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            app.SetTopDownView(origTopDown);
+            app.SetWallsVisible(origWalls);
+            app.SetCeilingRenderMode(origCeiling);
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [ModeSwitch]: " + string.Join("; ", errors);
+
+        return "PASS [ModeSwitch]: Enter/Exit hides & restores editor chrome, walls, ShadowsOnly ceiling, FOV (65/60), Orbit & TopDown modes cleanly.";
+    }
+
+    public static string RunUnobstructedSpawnCheck()
+    {
+        if (!TryGetRuntime(out var app, out _, out var wt, out _, out string err))
+            return "FAIL [UnobstructedSpawn]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+
+        try
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+
+            // Restore default room with a large Double Bed directly at (0, 0, 0)
+            var state = new InteriorPrototype.ProjectData
+            {
+                version = 4,
+                items = new List<InteriorPrototype.ItemData>
+                {
+                    new InteriorPrototype.ItemData
+                    {
+                        kind = "Double Bed",
+                        position = new Vector3(0f, 0f, 0f),
+                        rotation = 0f,
+                        color = LightingAtmosphereController.TropicalPaletteColors[1]
+                    }
+                }
+            };
+            app.RestoreProject(state);
+            Physics.SyncTransforms();
+
+            app.EnterWalkthrough();
+            Vector3 playerPos = wt.Character.transform.position;
+            float horizDist = new Vector2(playerPos.x, playerPos.z).magnitude;
+
+            // Double Bed footprint is 1.8m x 2.1m centered at (0,0,0) -> half-extents 0.9m x 1.05m
+            if (horizDist < 0.85f)
+                errors.Add($"Player spawned inside Double Bed at origin! pos={playerPos}, dist={horizDist:F2}m.");
+
+            // Check no overlap with bed colliders at spawn point
+            float checkR = wt.Character.radius * 0.9f;
+            Vector3 p0 = playerPos + Vector3.up * (checkR + 0.08f);
+            Vector3 p1 = playerPos + Vector3.up * (wt.Character.height - checkR);
+            Collider[] hits = Physics.OverlapCapsule(p0, p1, checkR, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+            foreach (var h in hits)
+            {
+                if (h == null || h == wt.Character || h.transform.IsChildOf(wt.Character.transform)) continue;
+                var sc = h.GetComponent<InteriorPrototype.SurfaceClassifier>();
+                if (sc != null && (sc.category == InteriorPrototype.SurfaceCategory.Floor || sc.category == InteriorPrototype.SurfaceCategory.Ceiling))
+                    continue;
+                errors.Add($"Spawn capsule overlaps collider '{h.name}' at {playerPos}.");
+            }
+        }
+        finally
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [UnobstructedSpawn]: " + string.Join("; ", errors);
+
+        return "PASS [UnobstructedSpawn]: Double Bed at (0,0,0) avoided; player spawned at clear unobstructed floor position.";
+    }
+
+    public static string RunDoorwayAndCollisionCheck()
+    {
+        if (!TryGetRuntime(out var app, out _, out var wt, out _, out string err))
+            return "FAIL [Collision]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+
+        try
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+
+            // --- Part A: Default room 1.0m door, solid wall, carpet step-over, sofa block ---
+            var defaultState = new InteriorPrototype.ProjectData
+            {
+                version = 4,
+                items = new List<InteriorPrototype.ItemData>
+                {
+                    new InteriorPrototype.ItemData
+                    {
+                        kind = "Carpet",
+                        position = new Vector3(-2.0f, 0f, 0.5f),
+                        rotation = 0f,
+                        color = LightingAtmosphereController.TropicalPaletteColors[2]
+                    },
+                    new InteriorPrototype.ItemData
+                    {
+                        kind = "3-Seater Sofa",
+                        position = new Vector3(2.0f, 0f, 0.5f),
+                        rotation = 0f,
+                        color = LightingAtmosphereController.TropicalPaletteColors[3]
+                    }
+                }
+            };
+            app.RestoreProject(defaultState);
+            Physics.SyncTransforms();
+
+            app.EnterWalkthrough();
+
+            // 1. Walk cleanly through default 1.0m door at (0, *, -3)
+            wt.TeleportTo(new Vector3(0f, 0.02f, -2.0f), 180f, 0f);
+            for (int i = 0; i < 15; i++) wt.MoveStep(new Vector3(0f, 0f, -0.12f));
+            float zAfterDefaultDoor = wt.Character.transform.position.z;
+            if (zAfterDefaultDoor > -3.35f)
+                errors.Add($"Failed to glide through default 1.0m door at z=-3: stopped at z={zAfterDefaultDoor:F2}.");
+
+            // 2. Blocked by solid back wall at (2.0, *, -3)
+            wt.TeleportTo(new Vector3(2.0f, 0.02f, -2.0f), 180f, 0f);
+            for (int i = 0; i < 15; i++) wt.MoveStep(new Vector3(0f, 0f, -0.12f));
+            float zAgainstWall = wt.Character.transform.position.z;
+            if (zAgainstWall < -2.9f)
+                errors.Add($"Passed through solid wall at z=-3! pos.z={zAgainstWall:F2}.");
+
+            // 3. Step smoothly over Carpet at (-2.0, 0, 0.5) (footprint 2.4m x 1.6m)
+            wt.TeleportTo(new Vector3(-3.4f, 0.02f, 0.5f), 90f, 0f);
+            for (int i = 0; i < 24; i++) wt.MoveStep(new Vector3(0.12f, 0f, 0f));
+            float xAfterCarpet = wt.Character.transform.position.x;
+            if (xAfterCarpet < -0.7f)
+                errors.Add($"Got stuck on Carpet: stopped at x={xAfterCarpet:F2} (expected > -0.7).");
+
+            // 4. Blocked by 3-Seater Sofa at (2.0, 0, 0.5) (footprint 2.1m x 0.9m)
+            wt.TeleportTo(new Vector3(2.0f, 0.02f, -1.0f), 0f, 0f);
+            for (int i = 0; i < 18; i++) wt.MoveStep(new Vector3(0f, 0f, 0.12f));
+            float zAgainstSofa = wt.Character.transform.position.z;
+            if (zAgainstSofa > 0.15f)
+                errors.Add($"Walked through 3-Seater Sofa at z=0.5! pos.z={zAgainstSofa:F2}.");
+
+            app.ExitWalkthrough();
+        }
+        finally
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [Collision-Default]: " + string.Join("; ", errors);
+
+        return "PASS [Collision-Default]: 1.0m door, carpet step-over, solid wall block, and 3-Seater Sofa block verified.";
+    }
+
+    public static string SetupTraced09mDoorPlan()
+    {
+        if (!TryGetRuntime(out var app, out _, out _, out _, out string err))
+            return "FAIL [TracedDoorSetup]: " + err;
+
+        if (app.IsWalkthroughActive) app.ExitWalkthrough();
+        app.GeneratePlan(BuildTraced09mDoorBalconyPlan());
+        return "OK [TracedDoorSetup]: Generated traced 0.9m door + balcony plan (await 1 frame for Destroy() before walking).";
+    }
+
+    public static string VerifyTraced09mDoorWalkthrough()
+    {
+        if (!TryGetRuntime(out var app, out _, out var wt, out _, out string err))
+            return "FAIL [Collision-09mDoor]: " + err;
+
+        var errors = new List<string>();
+        try
+        {
+            Physics.SyncTransforms();
+            app.EnterWalkthrough();
+
+            // 1. Walk cleanly through 0.9m door at (0, *, 2.5) onto balcony (z in [2.5, 4.3])
+            wt.TeleportTo(new Vector3(0f, 0.02f, 1.5f), 0f, 0f);
+            for (int i = 0; i < 16; i++) wt.MoveStep(new Vector3(0f, 0f, 0.12f));
+            float zOnBalcony = wt.Character.transform.position.z;
+            if (zOnBalcony < 3.05f)
+                errors.Add($"Failed to glide through traced 0.9m door at z=2.5 onto balcony: stopped at z={zOnBalcony:F2}.");
+
+            // 2. Continue walking to balcony railing at z=4.3 -> must be blocked
+            for (int i = 0; i < 16; i++) wt.MoveStep(new Vector3(0f, 0f, 0.12f));
+            float zAtRailing = wt.Character.transform.position.z;
+            if (zAtRailing > 4.25f)
+                errors.Add($"Passed through balcony railing at z=4.3! pos.z={zAtRailing:F2}.");
+        }
+        finally
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [Collision-09mDoor]: " + string.Join("; ", errors);
+
+        return "PASS [Collision-09mDoor]: Glided cleanly through traced 0.9m door onto balcony and blocked by balcony railing.";
+    }
+
+    public static string RunSunAndIndoorLightingCheck()
+    {
+        if (!TryGetRuntime(out var app, out var sun, out _, out var lc, out string err))
+            return "FAIL [Lighting]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+
+        try
+        {
+            // Ensure room has lamps
+            var state = BuildFurnishedDemoProject();
+            app.RestoreProject(state);
+
+            sun.ToggleAnimation(false);
+            sun.SetCityPreset(DefaultCity);
+            sun.SetDayOfYear(SummerSolsticeDay);
+            sun.SetNorthOffset(0f);
+
+            // 1. 09:30 AM Lights OFF
+            sun.SetTimeOfDay(9.5f);
+            lc.SetMasterLightsOn(false);
+
+            if (sun.CurrentSun.elevationDeg < 20f)
+                errors.Add($"09:30 AM sun elevation unexpectedly low: {sun.CurrentSun.elevationDeg:F1}°.");
+
+            int lampCount = 0;
+            foreach (var it in app.GetAllItems())
+            {
+                if (it.light == null) continue;
+                lampCount++;
+                if (it.light.enabled)
+                    errors.Add($"Lamp '{it.data.kind}' stayed enabled with MasterLightsOn=false.");
+                var fix = it.root != null ? it.root.transform.Find("Fixture") : null;
+                if (fix != null)
+                {
+                    var r = fix.GetComponent<Renderer>();
+                    if (r != null && r.sharedMaterial != null && r.sharedMaterial.HasProperty("_EmissionColor"))
+                    {
+                        Color em = r.sharedMaterial.GetColor("_EmissionColor");
+                        if (em.maxColorComponent > 0.01f)
+                            errors.Add($"Lamp '{it.data.kind}' fixture still emissive when OFF: {em}.");
+                    }
+                }
+            }
+            if (lampCount == 0)
+                errors.Add("No lamp items found to verify indoor lighting.");
+
+            // 2. 17:30 PM Golden Hour + Warm2700K ON + Emissive Fixture check
+            sun.SetTimeOfDay(17.5f);
+            lc.SetMasterLightsOn(true);
+            lc.SetLightingPreset("Warm2700K");
+
+            Color expected2700 = Mathf.CorrelatedColorTemperatureToRGB(2700f);
+            int emissiveChecked = 0;
+            foreach (var it in app.GetAllItems())
+            {
+                if (it.light == null) continue;
+                if (!it.light.enabled)
+                    errors.Add($"Lamp '{it.data.kind}' not enabled with MasterLightsOn=true.");
+                if (Vector3.Distance(new Vector3(it.light.color.r, it.light.color.g, it.light.color.b),
+                                     new Vector3(expected2700.r, expected2700.g, expected2700.b)) > 0.03f)
+                    errors.Add($"Lamp '{it.data.kind}' color mismatch for 2700K.");
+
+                var fix = it.root != null ? it.root.transform.Find("Fixture") : null;
+                if (fix != null)
+                {
+                    var r = fix.GetComponent<Renderer>();
+                    if (r != null && r.sharedMaterial != null && r.sharedMaterial.HasProperty("_EmissionColor"))
+                    {
+                        emissiveChecked++;
+                        Color em = r.sharedMaterial.GetColor("_EmissionColor");
+                        if (!r.sharedMaterial.IsKeywordEnabled("_EMISSION") || em.maxColorComponent < 0.5f)
+                            errors.Add($"Lamp '{it.data.kind}' fixture emission missing when ON: kw={r.sharedMaterial.IsKeywordEnabled("_EMISSION")}, em={em}.");
+                    }
+                }
+            }
+            if (emissiveChecked == 0)
+                errors.Add("No lamp Fixture renderers found to verify emissive glow.");
+
+            // 3. 21:00 PM Night: Warm2700K vs Neutral4000K vs Daylight6000K + Dusk ambient safeguard
+            sun.SetTimeOfDay(21.0f);
+            if (!sun.CurrentSun.isNight)
+                errors.Add($"Expected isNight=true at 21:00 PM, got el={sun.CurrentSun.elevationDeg:F1}°.");
+
+            lc.SetLightingPreset("Warm2700K");
+            Color warmCol = GetFirstLampColor(app);
+            Color nightAmbientOn = RenderSettings.ambientLight;
+
+            lc.SetLightingPreset("Neutral4000K");
+            Color neutralCol = GetFirstLampColor(app);
+
+            lc.SetLightingPreset("Daylight6000K");
+            Color coolCol = GetFirstLampColor(app);
+
+            if (warmCol.r <= warmCol.b)
+                errors.Add($"Warm2700K lamp color not warm (r={warmCol.r:F2}, b={warmCol.b:F2}).");
+            if (coolCol.b <= warmCol.b + 0.15f)
+                errors.Add($"Daylight6000K not noticeably cooler than Warm2700K (6000K.b={coolCol.b:F2} vs 2700K.b={warmCol.b:F2}).");
+            if (neutralCol.b <= warmCol.b + 0.05f || neutralCol.b >= coolCol.b)
+                errors.Add($"Neutral4000K blue channel ({neutralCol.b:F2}) not between 2700K ({warmCol.b:F2}) and 6000K ({coolCol.b:F2}).");
+
+            // Dusk ambient safeguard: ON should lift ambient above OFF
+            lc.SetMasterLightsOn(false);
+            Color nightAmbientOff = RenderSettings.ambientLight;
+            if (nightAmbientOn.maxColorComponent < 0.10f)
+                errors.Add($"Dusk ambient safeguard too dark with lights ON: max={nightAmbientOn.maxColorComponent:F3}.");
+            if (nightAmbientOn.maxColorComponent <= nightAmbientOff.maxColorComponent + 0.03f)
+                errors.Add($"Dusk ambient safeguard did not boost night ambient (ON={nightAmbientOn.maxColorComponent:F3}, OFF={nightAmbientOff.maxColorComponent:F3}).");
+        }
+        finally
+        {
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [Lighting]: " + string.Join("; ", errors);
+
+        return "PASS [Lighting]: 09:30 OFF, 17:30 Warm2700K + emissive fixtures, 21:00 2700K/4000K/6000K & dusk ambient safeguard verified.";
+    }
+
+    public static string RunPaletteShadeAndPersistenceCheck()
+    {
+        if (!TryGetRuntime(out var app, out _, out var wt, out var lc, out string err))
+            return "FAIL [Palette/SaveLoad]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+
+        try
+        {
+            // 1. Tropical palette check
+            var palette = app.GetPaletteColors();
+            if (palette == null || palette.Length != 8)
+                errors.Add($"Expected 8 tropical palette colors, got {palette?.Length ?? 0}.");
+            if (LightingAtmosphereController.TropicalSwatches.Length != 8)
+                errors.Add($"Expected 8 TropicalSwatches, got {LightingAtmosphereController.TropicalSwatches.Length}.");
+
+            // 2. HSV shade adjuster check
+            Color beige = LightingAtmosphereController.TropicalPaletteColors[1]; // Soft Beige
+            Color lighter = LightingAtmosphereController.AdjustColorShade(beige, 0.12f, 1.0f);
+            Color darker = LightingAtmosphereController.AdjustColorShade(beige, -0.18f, 1.0f);
+            Color vivid = LightingAtmosphereController.AdjustColorShade(beige, 0f, 1.35f);
+            Color muted = LightingAtmosphereController.AdjustColorShade(beige, 0f, 0.5f);
+
+            Color.RGBToHSV(lighter, out _, out _, out float vLight);
+            Color.RGBToHSV(darker, out _, out _, out float vDark);
+            Color.RGBToHSV(vivid, out _, out float sVivid, out _);
+            Color.RGBToHSV(muted, out _, out float sMuted, out _);
+
+            if (vLight <= vDark + 0.15f)
+                errors.Add($"HSV lightness offset ineffective: vLight={vLight:F2}, vDark={vDark:F2}.");
+            if (sVivid <= sMuted + 0.05f)
+                errors.Add($"HSV saturation scale ineffective: sVivid={sVivid:F2}, sMuted={sMuted:F2}.");
+
+            // 3. Paint two adjacent wall faces with shaded tropical colors + Undo/Redo check
+            app.SetWallsVisible(true);
+            app.CommitProjectState(); // Establish clean baseline in Undo history
+            Renderer face0 = null, face1 = null;
+            foreach (var sc in UnityEngine.Object.FindObjectsByType<InteriorPrototype.SurfaceClassifier>())
+            {
+                if (sc == null || !sc.gameObject.activeInHierarchy || sc.category != InteriorPrototype.SurfaceCategory.Wall) continue;
+                string n = sc.gameObject.name;
+                if (!n.StartsWith("sample-face-", StringComparison.Ordinal) && !n.Contains(":side")) continue;
+                var r = sc.GetComponent<Renderer>();
+                if (r == null || r.sharedMaterial == null) continue;
+                if (face0 == null) face0 = r;
+                else if (face1 == null && r.gameObject.name != face0.gameObject.name) { face1 = r; break; }
+            }
+            if (face0 != null && face1 != null)
+            {
+                string face0Name = face0.gameObject.name;
+                string face1Name = face1.gameObject.name;
+                Color origFace0 = face0.sharedMaterial.color;
+
+                app.SetCurrentActiveColor(LightingAtmosphereController.TropicalPaletteColors[1]); // Soft Beige
+                lc.SetShadeAdjustments(-0.12f, 1.2f);
+                Color shadedBeige = app.GetAdjustedActiveColor();
+                face0.sharedMaterial.color = shadedBeige;
+
+                app.SetCurrentActiveColor(LightingAtmosphereController.TropicalPaletteColors[4]); // Muted Terracotta
+                lc.SetShadeAdjustments(0.08f, 0.85f);
+                Color shadedTerra = app.GetAdjustedActiveColor();
+                face1.sharedMaterial.color = shadedTerra;
+
+                app.CommitProjectState();
+
+                // Undo should revert face0 back to origFace0
+                app.UndoProject();
+                var f0Undo = FindWallFaceByName(face0Name);
+                if (f0Undo == null || ColorDiff(f0Undo.sharedMaterial.color, origFace0) > 0.02f)
+                    errors.Add("Undo did not restore prior wall paint color.");
+
+                // Redo should restore shadedBeige & shadedTerra
+                app.RedoProject();
+                var f0Redo = FindWallFaceByName(face0Name);
+                var f1Redo = FindWallFaceByName(face1Name);
+                if (f0Redo == null || f1Redo == null || ColorDiff(f0Redo.sharedMaterial.color, shadedBeige) > 0.02f || ColorDiff(f1Redo.sharedMaterial.color, shadedTerra) > 0.02f)
+                    errors.Add("Redo did not restore shaded tropical wall paint colors.");
+            }
+            else
+            {
+                errors.Add("Could not find paintable wall faces to test Undo/Redo painting.");
+            }
+
+            // 4. Phase 2 v4 JSON Save/Load roundtrip
+            lc.SetMasterLightsOn(false);
+            lc.SetColorTemperatureKelvin(4200f);
+            lc.SetGlobalLightMultiplier(1.35f);
+            wt.SetEyeHeight(1.75f);
+
+            string v4Json = app.CaptureProject();
+            var parsedV4 = app.ParseProject(v4Json, false);
+            if (parsedV4.version != 4 || parsedV4.environment == null)
+                errors.Add("Captured v4 JSON invalid.");
+
+            // Mutate away
+            lc.SetMasterLightsOn(true);
+            lc.SetColorTemperatureKelvin(2700f);
+            lc.SetGlobalLightMultiplier(0.6f);
+            wt.SetEyeHeight(1.50f);
+
+            // Restore and verify
+            app.RestoreProject(parsedV4);
+            if (lc.MasterLightsOn != false)
+                errors.Add($"RestoreProject failed for indoorLightsMasterOn: got {lc.MasterLightsOn}.");
+            if (Mathf.Abs(lc.ColorTemperatureKelvin - 4200f) > 1f)
+                errors.Add($"RestoreProject failed for indoorLightKelvin: got {lc.ColorTemperatureKelvin:F1}.");
+            if (Mathf.Abs(lc.GlobalLightMultiplier - 1.35f) > 0.01f)
+                errors.Add($"RestoreProject failed for indoorAmbientMultiplier: got {lc.GlobalLightMultiplier:F2}.");
+            if (Mathf.Abs(wt.EyeHeight - 1.75f) > 0.01f)
+                errors.Add($"RestoreProject failed for walkthroughEyeHeight: got {wt.EyeHeight:F2}.");
+
+            // 5. Phase 1 v4 backward compatibility (Phase 2 fields absent in environment JSON)
+            string phase1V4Json = "{\"version\":4,\"items\":[],\"surfaces\":[],\"environment\":{\"latitude\":18.5204,\"longitude\":73.8567,\"timezoneOffsetHours\":5.5,\"dayOfYear\":172,\"timeOfDayHours\":9.5,\"northOffsetDegrees\":0,\"cityPreset\":\"Pune\"}}";
+            var parsedP1 = app.ParseProject(phase1V4Json, false);
+            if (parsedP1 == null || parsedP1.environment == null)
+            {
+                errors.Add("Phase 1 v4 JSON failed to parse.");
+            }
+            else
+            {
+                if (!parsedP1.environment.indoorLightsMasterOn)
+                    errors.Add("Phase 1 v4 compat: expected indoorLightsMasterOn=true default.");
+                if (Mathf.Abs(parsedP1.environment.indoorLightKelvin - 3200f) > 1f)
+                    errors.Add($"Phase 1 v4 compat: expected indoorLightKelvin=3200, got {parsedP1.environment.indoorLightKelvin:F1}.");
+                if (Mathf.Abs(parsedP1.environment.walkthroughEyeHeight - 1.60f) > 0.01f)
+                    errors.Add($"Phase 1 v4 compat: expected walkthroughEyeHeight=1.60, got {parsedP1.environment.walkthroughEyeHeight:F2}.");
+                if (Mathf.Abs(parsedP1.environment.indoorAmbientMultiplier - 1f) > 0.01f)
+                    errors.Add($"Phase 1 v4 compat: expected indoorAmbientMultiplier=1.0, got {parsedP1.environment.indoorAmbientMultiplier:F2}.");
+            }
+
+            // 6. Clamping of out-of-range Phase 2 fields
+            string badRangeJson = "{\"version\":4,\"items\":[],\"surfaces\":[],\"environment\":{\"indoorLightKelvin\":99999,\"walkthroughEyeHeight\":9.5,\"indoorAmbientMultiplier\":10.0}}";
+            var clamped = app.ParseProject(badRangeJson, false);
+            if (clamped.environment.indoorLightKelvin > 6500f || clamped.environment.walkthroughEyeHeight > 1.85f || clamped.environment.indoorAmbientMultiplier > 2f)
+                errors.Add($"Phase 2 field clamping failed: K={clamped.environment.indoorLightKelvin}, eye={clamped.environment.walkthroughEyeHeight}, mult={clamped.environment.indoorAmbientMultiplier}.");
+        }
+        finally
+        {
+            lc.ResetShadeAdjustments();
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [Palette/SaveLoad]: " + string.Join("; ", errors);
+
+        return "PASS [Palette/SaveLoad]: 8 tropical swatches, HSV shade adjuster, Undo/Redo, v4 roundtrip, Phase 1 v4 backward-compat, and range clamping verified.";
+    }
+
+    public static string PrepareScreenshotState(string stateName)
+    {
+        if (!TryGetRuntime(out var app, out var sun, out var wt, out var lc, out string err))
+            return "FAIL [Screenshot]: " + err;
+
+        sun.ToggleAnimation(false);
+        sun.SetCityPreset(DefaultCity);
+        sun.SetDayOfYear(SummerSolsticeDay);
+        sun.SetNorthOffset(0f);
+        lc.ResetShadeAdjustments();
+
+        switch (stateName)
+        {
+            case "0930_Morning_LightsOff":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                app.RestoreProject(BuildFurnishedDemoProject());
+                PaintDemoRoomTropical(lc);
+                sun.SetTimeOfDay(9.5f);
+                lc.SetMasterLightsOn(false);
+                app.EnterWalkthrough();
+                wt.TeleportTo(new Vector3(-1.8f, 0.02f, -1.6f), 28f, 4f);
+                break;
+
+            case "1730_GoldenHour_Warm2700K":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                app.RestoreProject(BuildFurnishedDemoProject());
+                PaintDemoRoomTropical(lc);
+                sun.SetTimeOfDay(17.5f);
+                lc.SetMasterLightsOn(true);
+                lc.SetLightingPreset("Warm2700K");
+                app.EnterWalkthrough();
+                wt.TeleportTo(new Vector3(-1.8f, 0.02f, -1.6f), 28f, 4f);
+                break;
+
+            case "2100_Night_Warm2700K":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                app.RestoreProject(BuildFurnishedDemoProject());
+                PaintDemoRoomTropical(lc);
+                sun.SetTimeOfDay(21.0f);
+                lc.SetMasterLightsOn(true);
+                lc.SetLightingPreset("Warm2700K");
+                app.EnterWalkthrough();
+                wt.TeleportTo(new Vector3(-1.8f, 0.02f, -1.6f), 28f, 4f);
+                break;
+
+            case "2100_Night_Neutral4000K":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                app.RestoreProject(BuildFurnishedDemoProject());
+                PaintDemoRoomTropical(lc);
+                sun.SetTimeOfDay(21.0f);
+                lc.SetMasterLightsOn(true);
+                lc.SetLightingPreset("Neutral4000K");
+                app.EnterWalkthrough();
+                wt.TeleportTo(new Vector3(-1.8f, 0.02f, -1.6f), 28f, 4f);
+                break;
+
+            case "TracedPlan_09mDoor_Balcony_ShadedPaint":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                app.GeneratePlan(BuildTraced09mDoorBalconyPlan());
+                PaintTracedPlanTropical(lc);
+                sun.SetTimeOfDay(10.0f);
+                lc.SetMasterLightsOn(true);
+                lc.SetLightingPreset("Warm2700K");
+                app.EnterWalkthrough();
+                wt.TeleportTo(new Vector3(-1.1f, 0.02f, -0.6f), 18f, 3f);
+                break;
+
+            default:
+                return "FAIL [Screenshot]: Unknown state " + stateName;
+        }
+
+        return $"STATE [{stateName}]: mode={app.CurrentCameraMode}, t={sun.TimeOfDayHours:F2}h, el={sun.CurrentSun.elevationDeg:F1}°, lights={lc.MasterLightsOn}, K={lc.ColorTemperatureKelvin:F0}K";
+    }
+
+    public static FloorPlanEditor.Plan BuildTraced09mDoorBalconyPlan()
+    {
+        var plan = new FloorPlanEditor.Plan { version = 2, width = 6f, depth = 5f, height = 2.8f, thickness = 0.15f };
+
+        var southWall = new FloorPlanEditor.Wall
+        {
+            id = "wall_south",
+            a = new Vector2(-3f, -2.5f),
+            b = new Vector2(3f, -2.5f),
+            openings = new List<FloorPlanEditor.Opening>
+            {
+                new FloorPlanEditor.Opening { id = "win_south", center = 3.0f, width = 2.0f, height = 1.4f, sill = 0.9f }
+            }
+        };
+        var eastWall = new FloorPlanEditor.Wall
+        {
+            id = "wall_east",
+            a = new Vector2(3f, -2.5f),
+            b = new Vector2(3f, 2.5f),
+            openings = new List<FloorPlanEditor.Opening>
+            {
+                new FloorPlanEditor.Opening { id = "win_east", center = 2.5f, width = 1.6f, height = 1.4f, sill = 0.9f }
+            }
+        };
+        var northWall = new FloorPlanEditor.Wall
+        {
+            id = "wall_north",
+            a = new Vector2(-3f, 2.5f),
+            b = new Vector2(3f, 2.5f),
+            openings = new List<FloorPlanEditor.Opening>
+            {
+                // Traced 0.9m x 2.1m door onto balcony at x=0 (center=3.0 along 6m wall)
+                new FloorPlanEditor.Opening { id = "door_balcony_09m", center = 3.0f, width = 0.9f, height = 2.1f, sill = 0f }
+            }
+        };
+        var westWall = new FloorPlanEditor.Wall
+        {
+            id = "wall_west",
+            a = new Vector2(-3f, 2.5f),
+            b = new Vector2(-3f, -2.5f)
+        };
+        plan.walls.AddRange(new[] { southWall, eastWall, northWall, westWall });
+
+        plan.floorAreas.Add(new FloorPlanEditor.FloorArea
+        {
+            id = "interior_main",
+            type = "Interior",
+            rect = new Rect(-3f, -2.5f, 6f, 5f),
+            elevation = 0f,
+            slabThickness = 0.2f
+        });
+
+        plan.balconies.Add(new FloorPlanEditor.BalconyData
+        {
+            id = "balcony_north",
+            hostWallId = "wall_north",
+            offsetAlongWall = 1.0f,
+            width = 4.0f,
+            depth = 1.8f,
+            outwardSign = 1,
+            elevation = 0f,
+            slabThickness = 0.18f,
+            railing = new FloorPlanEditor.RailingData
+            {
+                id = "railing_north",
+                style = "Glass",
+                height = 1.05f
+            }
+        });
+
+        return plan;
+    }
+
+    static InteriorPrototype.ProjectData BuildFurnishedDemoProject()
+    {
+        var p = LightingAtmosphereController.TropicalPaletteColors;
+        return new InteriorPrototype.ProjectData
+        {
+            version = 4,
+            items = new List<InteriorPrototype.ItemData>
+            {
+                new InteriorPrototype.ItemData { kind = "3-Seater Sofa", position = new Vector3(1.6f, 0f, 1.3f), rotation = 180f, color = p[2] },
+                new InteriorPrototype.ItemData { kind = "Coffee Table", position = new Vector3(1.6f, 0f, 0.0f), rotation = 0f, color = p[3] },
+                new InteriorPrototype.ItemData { kind = "Carpet", position = new Vector3(1.4f, 0f, 0.2f), rotation = 0f, color = p[1] },
+                new InteriorPrototype.ItemData { kind = "Lounge Armchair", position = new Vector3(-0.3f, 0f, 0.7f), rotation = 45f, color = p[4] },
+                new InteriorPrototype.ItemData { kind = "Floor lamp", position = new Vector3(3.1f, 0f, 1.9f), rotation = 0f, color = p[0], intensity = 3.2f, range = 9f, enabled = true },
+                new InteriorPrototype.ItemData { kind = "Arc Floor Lamp", position = new Vector3(-2.6f, 0f, 2.0f), rotation = 135f, color = p[0], intensity = 2.8f, range = 8.5f, enabled = true },
+                new InteriorPrototype.ItemData { kind = "Ceiling light", position = new Vector3(0.5f, 2.75f, 0.4f), rotation = 0f, color = p[0], intensity = 3.0f, range = 10f, enabled = true }
+            }
+        };
+    }
+
+    static void PaintDemoRoomTropical(LightingAtmosphereController lc)
+    {
+        Color warmBeige = LightingAtmosphereController.AdjustColorShade(LightingAtmosphereController.TropicalPaletteColors[1], 0.02f, 0.95f);
+        Color accentTerra = LightingAtmosphereController.AdjustColorShade(LightingAtmosphereController.TropicalPaletteColors[4], 0.05f, 0.85f);
+
+        foreach (var sc in UnityEngine.Object.FindObjectsByType<InteriorPrototype.SurfaceClassifier>())
+        {
+            if (sc == null || sc.category != InteriorPrototype.SurfaceCategory.Wall) continue;
+            if (!sc.gameObject.name.StartsWith("sample-face-", StringComparison.Ordinal)) continue;
+            var r = sc.GetComponent<Renderer>();
+            if (r == null || r.sharedMaterial == null) continue;
+            // Accent right wall in shaded Muted Terracotta, other walls in Soft Beige
+            r.sharedMaterial.color = sc.surfaceId == "default_wall_right" ? accentTerra : warmBeige;
+        }
+    }
+
+    static void PaintTracedPlanTropical(LightingAtmosphereController lc)
+    {
+        Color lightBeige = LightingAtmosphereController.AdjustColorShade(LightingAtmosphereController.TropicalPaletteColors[1], 0.04f, 0.90f);
+        Color shadedTerra = LightingAtmosphereController.AdjustColorShade(LightingAtmosphereController.TropicalPaletteColors[4], -0.04f, 0.95f);
+        Color pastelSage = LightingAtmosphereController.AdjustColorShade(LightingAtmosphereController.TropicalPaletteColors[5], 0.03f, 1.0f);
+
+        foreach (var sc in UnityEngine.Object.FindObjectsByType<InteriorPrototype.SurfaceClassifier>())
+        {
+            if (sc == null || sc.category != InteriorPrototype.SurfaceCategory.Wall) continue;
+            if (!sc.gameObject.name.Contains(":side")) continue;
+            var r = sc.GetComponent<Renderer>();
+            if (r == null || r.sharedMaterial == null) continue;
+            if (sc.surfaceId == "wall_east") r.sharedMaterial.color = shadedTerra;
+            else if (sc.surfaceId == "wall_north") r.sharedMaterial.color = pastelSage;
+            else r.sharedMaterial.color = lightBeige;
+        }
+    }
+
+    static Color GetFirstLampColor(InteriorPrototype app)
+    {
+        foreach (var it in app.GetAllItems())
+        {
+            if (it.light != null) return it.light.color;
+        }
+        return Color.black;
+    }
+
+    static float ColorDiff(Color a, Color b)
+    {
+        return Mathf.Abs(a.r - b.r) + Mathf.Abs(a.g - b.g) + Mathf.Abs(a.b - b.b);
+    }
+
+    static Renderer FindWallFaceByName(string faceName)
+    {
+        foreach (var sc in UnityEngine.Object.FindObjectsByType<InteriorPrototype.SurfaceClassifier>())
+        {
+            if (sc != null && sc.gameObject.activeInHierarchy && sc.gameObject.name == faceName)
+                return sc.GetComponent<Renderer>();
+        }
+        return null;
+    }
+
+    static GameObject FindSceneObjectByName(string name)
+    {
+        foreach (var tr in Resources.FindObjectsOfTypeAll<Transform>())
+        {
+            if (tr == null || tr.hideFlags != HideFlags.None) continue;
+            if (tr.gameObject.scene.IsValid() && tr.name == name)
+                return tr.gameObject;
+        }
+        return null;
+    }
+
+    static bool TryGetRuntime(
+        out InteriorPrototype app,
+        out SunlightController sun,
+        out WalkthroughController wt,
+        out LightingAtmosphereController lc,
+        out string error)
+    {
+        app = UnityEngine.Object.FindAnyObjectByType<InteriorPrototype>();
+        sun = UnityEngine.Object.FindAnyObjectByType<SunlightController>();
+        wt = UnityEngine.Object.FindAnyObjectByType<WalkthroughController>();
+        lc = UnityEngine.Object.FindAnyObjectByType<LightingAtmosphereController>();
+        if (app == null) { error = "InteriorPrototype not found in scene."; return false; }
+        if (sun == null) { error = "SunlightController not found in scene."; return false; }
+        if (wt == null) { error = "WalkthroughController not found in scene."; return false; }
+        if (lc == null) { error = "LightingAtmosphereController not found in scene."; return false; }
+        error = null;
+        return true;
+    }
 }
 
 ```

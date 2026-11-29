@@ -196,6 +196,7 @@ public class WalkthroughController : MonoBehaviour
                 var sc = floors[i];
                 if (sc == null || !sc.gameObject.activeInHierarchy) continue;
                 if (sc.category != InteriorPrototype.SurfaceCategory.Floor) continue;
+                if (BelongsToFurnitureItem(sc.transform, out _)) continue;
 
                 Rect r = ResolveFloorRect(sc);
                 float area = r.width * r.height;
@@ -319,11 +320,62 @@ public class WalkthroughController : MonoBehaviour
         return true;
     }
 
+    private bool BelongsToFurnitureItem(Transform t, out bool isFloorCovering)
+    {
+        isFloorCovering = false;
+        if (t == null) return false;
+
+        if (app != null)
+        {
+            var items = app.GetAllItems();
+            if (items != null)
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    var it = items[i];
+                    if (it == null || it.root == null) continue;
+                    if (t == it.root.transform || t.IsChildOf(it.root.transform))
+                    {
+                        isFloorCovering = it.data != null && InteriorPrototype.IsFloorCovering(it.data.kind);
+                        return true;
+                    }
+                }
+            }
+        }
+
+        Transform cur = t;
+        while (cur != null && cur != transform)
+        {
+            var sc = cur.GetComponent<InteriorPrototype.SurfaceClassifier>();
+            if (sc != null && sc.category == InteriorPrototype.SurfaceCategory.Furniture)
+            {
+                isFloorCovering = InteriorPrototype.IsFloorCovering(cur.name);
+                return true;
+            }
+            if (InteriorPrototype.IsFloorCovering(cur.name))
+            {
+                isFloorCovering = true;
+                return true;
+            }
+            cur = cur.parent;
+        }
+
+        return false;
+    }
+
     private bool IsIgnoredSpawnCollider(Collider col)
     {
         if (col == null || !col.enabled) return true;
         if (playerObj != null && (col.gameObject == playerObj || col.transform.IsChildOf(playerObj.transform)))
             return true;
+
+        // Check placed furniture items FIRST: InteriorPrototype.Box() defaults child
+        // furniture sub-meshes to SurfaceCategory.Floor, so we must never ignore them
+        // unless the item is a floor covering (Carpet / Round carpet / Runner rug).
+        if (BelongsToFurnitureItem(col.transform, out bool isFloorCovering))
+        {
+            return isFloorCovering;
+        }
 
         var classifier = col.GetComponent<InteriorPrototype.SurfaceClassifier>()
             ?? col.GetComponentInParent<InteriorPrototype.SurfaceClassifier>();
@@ -344,13 +396,6 @@ public class WalkthroughController : MonoBehaviour
             || colName == "BalconySlab")
         {
             return true;
-        }
-
-        Transform t = col.transform;
-        while (t != null && t != transform)
-        {
-            if (InteriorPrototype.IsFloorCovering(t.name)) return true;
-            t = t.parent;
         }
 
         return false;
