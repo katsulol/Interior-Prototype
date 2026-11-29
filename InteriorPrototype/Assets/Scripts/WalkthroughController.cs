@@ -36,7 +36,7 @@ public class WalkthroughController : MonoBehaviour
     [SerializeField] private float mouseSensitivity = 2.2f;
     [SerializeField] private float minPitch = -75f;
     [SerializeField] private float maxPitch = 75f;
-    [SerializeField] private float killFloorY = -5f;
+    [SerializeField] private float killFloorY = -2.5f;
 
     private InteriorPrototype app;
     private SunlightController sun;

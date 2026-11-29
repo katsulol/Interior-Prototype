@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using UnityEngine;
 using UnityEngine.EventSystems;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
 
 // Attach to an empty GameObject in a new Unity 3D scene.
 // Uses legacy input: set Active Input Handling to Both or Input Manager (Old).
@@ -29,12 +31,15 @@ public partial class InteriorPrototype : MonoBehaviour
     {
         Orbit,
         TopDown,
-        Walkthrough
+        Walkthrough,
+        TowerOverview
     }
 
     public CameraMode CurrentCameraMode { get; private set; } = CameraMode.Orbit;
     public bool IsWalkthroughActive => CurrentCameraMode == CameraMode.Walkthrough;
+    public bool IsTowerOverviewActive => CurrentCameraMode == CameraMode.TowerOverview;
     public event Action<CameraMode> OnCameraModeChanged;
+    public event Action OnArchitectureRebuilt;
 
     public class SurfaceClassifier : MonoBehaviour
     {
@@ -77,6 +82,8 @@ public partial class InteriorPrototype : MonoBehaviour
     Color[] palette => LightingAtmosphereController.TropicalPaletteColors;
     WalkthroughController walkthroughController;
     LightingAtmosphereController lightingController;
+    TowerStacker towerStacker;
+    SocietyLayoutController societyController;
     bool savedWallsVisible = true;
     CeilingRenderMode savedCeilingMode = CeilingRenderMode.ShadowsOnly;
     bool savedTopDown;
@@ -209,6 +216,7 @@ public partial class InteriorPrototype : MonoBehaviour
         targetFocus = new Vector3(0, 1, 0);
         targetDistance = Mathf.Max(Width, Depth) * 1.5f;
         message = "Layout generated. Ready to decorate.";
+        NotifyArchitectureRebuilt();
     }
 
     void BuildBalconies(FloorPlanEditor.Plan plan)
@@ -374,7 +382,7 @@ public partial class InteriorPrototype : MonoBehaviour
         cam.clearFlags = CameraClearFlags.SolidColor;
         cam.backgroundColor = new Color(.12f, .15f, .18f);
         cam.nearClipPlane = .05f;
-        cam.farClipPlane = 500;
+        cam.farClipPlane = 1000f;
         RenderSettings.ambientLight = new Color(.4f, .4f, .4f);
 
         currentFocus = targetFocus;
@@ -387,7 +395,7 @@ public partial class InteriorPrototype : MonoBehaviour
         foreach (Transform t in transform) if (!existing.Contains(t)) building.Add(t.gameObject);
         for (int i = 0; i < wallFaces.Count; i++) wallFaces[i].gameObject.name = "sample-face-" + i;
 
-        // Attach headless real-sunlight, indoor lighting, and walkthrough controllers before initial history snapshot
+        // Attach headless real-sunlight, indoor lighting, walkthrough, tower, and society controllers before initial history snapshot
         if (GetComponent<SunlightController>() == null)
         {
             gameObject.AddComponent<SunlightController>();
@@ -402,6 +410,21 @@ public partial class InteriorPrototype : MonoBehaviour
         {
             walkthroughController = gameObject.AddComponent<WalkthroughController>();
         }
+        towerStacker = GetComponent<TowerStacker>();
+        if (towerStacker == null)
+        {
+            towerStacker = gameObject.AddComponent<TowerStacker>();
+        }
+        societyController = GetComponent<SocietyLayoutController>();
+        if (societyController == null)
+        {
+            societyController = gameObject.AddComponent<SocietyLayoutController>();
+        }
+
+        OnCameraModeChanged += HandleCameraModeChanged;
+        towerStacker.RebuildFromActivePlan(GetActivePlan(), Width, Depth, Height);
+        towerStacker.ApplyVisibilityForMode(CurrentCameraMode);
+        ApplyUrpShadowProfile(CurrentCameraMode);
 
         InitializeProjectHistory();
 
@@ -476,6 +499,42 @@ public partial class InteriorPrototype : MonoBehaviour
         var ceilRenderer = ceilObj.GetComponent<Renderer>();
         if (ceilRenderer != null) ceilingRenderers.Add(ceilRenderer);
         ApplyCeilingRenderMode();
+        NotifyArchitectureRebuilt();
+    }
+
+    void NotifyArchitectureRebuilt()
+    {
+        if (towerStacker != null)
+        {
+            towerStacker.RebuildFromActivePlan(GetActivePlan(), Width, Depth, Height);
+            towerStacker.ApplyVisibilityForMode(CurrentCameraMode);
+        }
+        OnArchitectureRebuilt?.Invoke();
+    }
+
+    void HandleCameraModeChanged(CameraMode mode)
+    {
+        if (towerStacker != null)
+        {
+            towerStacker.ApplyVisibilityForMode(mode);
+        }
+        ApplyUrpShadowProfile(mode);
+    }
+
+    public void ApplyUrpShadowProfile(CameraMode mode)
+    {
+        var urp = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+        if (urp == null) return;
+        if (mode == CameraMode.TowerOverview)
+        {
+            urp.shadowDistance = 350f;
+            urp.cascade4Split = new Vector3(0.08f, 0.25f, 0.55f);
+        }
+        else
+        {
+            urp.shadowDistance = 180f;
+            urp.cascade4Split = new Vector3(0.04f, 0.14f, 0.38f);
+        }
     }
 
     static readonly Color SoftWhite = new Color(0.96f, 0.96f, 0.98f, 1f);
@@ -1241,7 +1300,7 @@ public partial class InteriorPrototype : MonoBehaviour
 
     void SyncOrbitTopDownMode()
     {
-        if (IsWalkthroughActive) return;
+        if (IsWalkthroughActive || IsTowerOverviewActive) return;
         CameraMode desired = topDown ? CameraMode.TopDown : CameraMode.Orbit;
         if (CurrentCameraMode != desired)
         {
@@ -1272,20 +1331,24 @@ public partial class InteriorPrototype : MonoBehaviour
         if (Input.GetKeyDown(KeyCode.Escape)) { CancelMove(); paintMode = false; }
 
         bool overUI = (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject()) 
-            || (!useUGUI && Input.mousePosition.x < Panel + 16);
+            || (!useUGUI && Input.mousePosition.x < Panel + 16)
+            || GUIUtility.hotControl != 0;
 
-        // Hold Space to toggle top-down camera view
-        if (Input.GetKeyDown(KeyCode.Space))
+        // Hold Space to toggle top-down camera view (disabled in TowerOverview)
+        if (!IsTowerOverviewActive)
         {
-            topDown = !topDown;
-            spaceHoldTopDown = true;
-            SyncOrbitTopDownMode();
-        }
-        else if (Input.GetKeyUp(KeyCode.Space) && spaceHoldTopDown)
-        {
-            topDown = !topDown;
-            spaceHoldTopDown = false;
-            SyncOrbitTopDownMode();
+            if (Input.GetKeyDown(KeyCode.Space))
+            {
+                topDown = !topDown;
+                spaceHoldTopDown = true;
+                SyncOrbitTopDownMode();
+            }
+            else if (Input.GetKeyUp(KeyCode.Space) && spaceHoldTopDown)
+            {
+                topDown = !topDown;
+                spaceHoldTopDown = false;
+                SyncOrbitTopDownMode();
+            }
         }
 
         // Camera input updates target values (smoothed in LateUpdate)
@@ -1298,7 +1361,7 @@ public partial class InteriorPrototype : MonoBehaviour
             }
             if (Input.GetMouseButton(2))
             {
-                float panScale = Mathf.Clamp(targetDistance * 0.012f, 0.03f, 0.35f);
+                float panScale = Mathf.Clamp(targetDistance * 0.012f, 0.03f, IsTowerOverviewActive ? 1.5f : 0.35f);
                 var right = cam.transform.right;
                 var forward = Vector3.ProjectOnPlane(cam.transform.up, Vector3.up).normalized;
                 targetFocus -= (right * Input.GetAxis("Mouse X") + forward * Input.GetAxis("Mouse Y")) * panScale;
@@ -1306,11 +1369,14 @@ public partial class InteriorPrototype : MonoBehaviour
             float scroll = Input.mouseScrollDelta.y;
             if (Mathf.Abs(scroll) > 0.01f)
             {
-                targetDistance = Mathf.Clamp(targetDistance - scroll * 1.5f, 2f, 40f);
+                float minDist = IsTowerOverviewActive ? 15f : 2f;
+                float maxDist = IsTowerOverviewActive ? 300f : 60f;
+                float zoomStep = IsTowerOverviewActive ? Mathf.Max(3f, targetDistance * 0.12f) : 1.5f;
+                targetDistance = Mathf.Clamp(targetDistance - scroll * zoomStep, minDist, maxDist);
             }
 
             // WASD Panning & Q/E Rotation
-            float panSpeed = Mathf.Clamp(targetDistance * 0.6f, 4f, 20f) * Time.deltaTime;
+            float panSpeed = Mathf.Clamp(targetDistance * 0.6f, 4f, IsTowerOverviewActive ? 60f : 20f) * Time.deltaTime;
             Vector3 camRight = cam.transform.right;
             camRight.y = 0;
             if (camRight.sqrMagnitude > 0.001f) camRight.Normalize();
@@ -1327,6 +1393,13 @@ public partial class InteriorPrototype : MonoBehaviour
             float rotSpeed = 75f * Time.deltaTime;
             if (Input.GetKey(KeyCode.Q)) targetYaw -= rotSpeed;
             if (Input.GetKey(KeyCode.E)) targetYaw += rotSpeed;
+        }
+
+        // Disable furniture selection, placement, and wall painting while in TowerOverview
+        if (IsTowerOverviewActive)
+        {
+            UpdateSelectionBox();
+            return;
         }
 
         // Focus selected item with F key
@@ -1577,10 +1650,25 @@ public partial class InteriorPrototype : MonoBehaviour
         if (lightingController == null) lightingController = GetComponent<LightingAtmosphereController>();
         return lightingController;
     }
+    public TowerStacker GetTowerStacker()
+    {
+        if (towerStacker == null) towerStacker = GetComponent<TowerStacker>();
+        return towerStacker;
+    }
+    public SocietyLayoutController GetSocietyController()
+    {
+        if (societyController == null) societyController = GetComponent<SocietyLayoutController>();
+        return societyController;
+    }
+    public FloorPlanEditor.Plan GetActivePlan() => HasCustomLayout(activeLayout) ? activeLayout : null;
+    public float GetRoomWidth() => Width;
+    public float GetRoomDepth() => Depth;
+    public float GetRoomHeight() => Height;
 
     public void EnterWalkthrough()
     {
         if (planEditing || IsWalkthroughActive || cam == null) return;
+        if (IsTowerOverviewActive) ExitTowerOverview();
 
         CancelMove();
         paintMode = false;
@@ -1635,6 +1723,94 @@ public partial class InteriorPrototype : MonoBehaviour
     {
         if (IsWalkthroughActive) ExitWalkthrough();
         else EnterWalkthrough();
+    }
+
+    public void EnterTowerOverview()
+    {
+        if (planEditing || IsTowerOverviewActive || cam == null) return;
+        if (IsWalkthroughActive) ExitWalkthrough();
+
+        CancelMove();
+        paintMode = false;
+        selected = null;
+        if (selectionBox != null) selectionBox.SetActive(false);
+
+        savedWallsVisible = wallsVisible;
+        savedCeilingMode = ceilingMode;
+        savedTopDown = topDown;
+        spaceHoldTopDown = false;
+
+        SetWallsVisible(true);
+        SetCeilingRenderMode(CeilingRenderMode.Visible);
+        topDown = false;
+
+        cam.orthographic = false;
+        cam.fieldOfView = 60f;
+
+        var ts = GetTowerStacker();
+        int totalFloors = ts != null ? ts.TotalFloors : 1;
+        int activeFloorIndex = ts != null ? ts.ActiveFloorIndex : 0;
+        float floorStep = ts != null ? ts.FloorToFloorHeight : 3.0f;
+
+        targetFocus = new Vector3(0f, (totalFloors * 0.5f - activeFloorIndex) * floorStep, 0f);
+        targetDistance = Mathf.Clamp(totalFloors * 2.8f + 35f, 30f, 220f);
+        targetPitch = 28f;
+
+        CurrentCameraMode = CameraMode.TowerOverview;
+        lastCameraModeSwitchFrame = Time.frameCount;
+        OnCameraModeChanged?.Invoke(CurrentCameraMode);
+    }
+
+    public void ExitTowerOverview()
+    {
+        if (!IsTowerOverviewActive) return;
+
+        targetFocus = new Vector3(0f, 1f, 0f);
+        targetDistance = Mathf.Max(Width, Depth) * 1.5f;
+        targetPitch = 48f;
+
+        SetWallsVisible(savedWallsVisible);
+        SetCeilingRenderMode(savedCeilingMode);
+        topDown = savedTopDown;
+
+        if (cam != null)
+        {
+            cam.orthographic = topDown;
+            cam.fieldOfView = 60f;
+        }
+
+        CurrentCameraMode = savedTopDown ? CameraMode.TopDown : CameraMode.Orbit;
+        lastCameraModeSwitchFrame = Time.frameCount;
+        OnCameraModeChanged?.Invoke(CurrentCameraMode);
+    }
+
+    public void ToggleTowerOverview()
+    {
+        if (IsTowerOverviewActive) ExitTowerOverview();
+        else EnterTowerOverview();
+    }
+
+    public void SetCameraMode(CameraMode mode)
+    {
+        switch (mode)
+        {
+            case CameraMode.TowerOverview:
+                EnterTowerOverview();
+                break;
+            case CameraMode.Walkthrough:
+                EnterWalkthrough();
+                break;
+            case CameraMode.TopDown:
+                if (IsWalkthroughActive) ExitWalkthrough();
+                if (IsTowerOverviewActive) ExitTowerOverview();
+                SetTopDownView(true);
+                break;
+            case CameraMode.Orbit:
+                if (IsWalkthroughActive) ExitWalkthrough();
+                if (IsTowerOverviewActive) ExitTowerOverview();
+                SetTopDownView(false);
+                break;
+        }
     }
     public int GetPositionSnapIndex() => posSnapIndex;
     public void SetPositionSnapIndex(int i) => posSnapIndex = Mathf.Clamp(i, 0, posSnapOptions.Length - 1);
@@ -1911,6 +2087,7 @@ public partial class InteriorPrototype : MonoBehaviour
 
     void OnDestroy()
     {
+        OnCameraModeChanged -= HandleCameraModeChanged;
         foreach (var m in ownedMaterials) if (m != null) Destroy(m);
         if (baseMaterial != null) Destroy(baseMaterial);
     }
