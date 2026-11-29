@@ -1035,7 +1035,10 @@ public class GeoContextController : MonoBehaviour, ISurroundingsProvider
         if (parent == null) return;
         for (int i = parent.childCount - 1; i >= 0; i--)
         {
-            SafeDestroy(parent.GetChild(i).gameObject);
+            Transform child = parent.GetChild(i);
+            child.gameObject.SetActive(false);
+            child.SetParent(null);
+            SafeDestroy(child.gameObject);
         }
     }
 
