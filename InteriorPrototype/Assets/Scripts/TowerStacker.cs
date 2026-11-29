@@ -496,7 +496,12 @@ public class TowerStacker : MonoBehaviour
             int last = floorSlots.Count - 1;
             var slot = floorSlots[last];
             floorSlots.RemoveAt(last);
-            if (slot != null && slot.root != null) SafeDestroy(slot.root);
+            if (slot != null && slot.root != null)
+            {
+                slot.root.SetActive(false);
+                slot.root.transform.SetParent(null, false);
+                SafeDestroy(slot.root);
+            }
         }
 
         int slotIdx = 0;
