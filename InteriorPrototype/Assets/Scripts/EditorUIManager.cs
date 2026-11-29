@@ -111,7 +111,16 @@ public class EditorUIManager : MonoBehaviour
     bool sunHudCollapsed;
     bool sunSliderDragging;
 
+    // Minimal temporary Phase 3 Tower & Society Dev HUD (no uGUI redesign)
+    public bool showTowerDevHud = true;
+    bool towerHudCollapsed;
+    bool towerSliderDragging;
+    string cachedSunlightSummary = "Sunlight audit pending...";
+    string lastAuditKey = "";
+    bool sunlightAuditDirty = true;
+
     public Rect SunDevHudRect => IsSunDevHudVisible() ? GetSunDevHudRect() : Rect.zero;
+    public Rect TowerDevHudRect => IsTowerDevHudVisible() ? GetTowerDevHudRect() : Rect.zero;
 
     void Awake()
     {
@@ -127,6 +136,11 @@ public class EditorUIManager : MonoBehaviour
         if (app != null)
         {
             app.OnCameraModeChanged += OnCameraModeChanged;
+            app.OnArchitectureRebuilt += MarkSunlightAuditDirty;
+            var ts = app.GetTowerStacker();
+            if (ts != null) ts.OnTowerChanged += OnTowerOrSocietyChanged;
+            var soc = app.GetSocietyController();
+            if (soc != null) soc.OnSocietyChanged += MarkSunlightAuditDirty;
             OnCameraModeChanged(app.CurrentCameraMode);
         }
     }
@@ -1246,9 +1260,27 @@ public class EditorUIManager : MonoBehaviour
 
     void OnDestroy()
     {
-        if (app != null) app.OnCameraModeChanged -= OnCameraModeChanged;
+        if (app != null)
+        {
+            app.OnCameraModeChanged -= OnCameraModeChanged;
+            app.OnArchitectureRebuilt -= MarkSunlightAuditDirty;
+            var ts = app.GetTowerStacker();
+            if (ts != null) ts.OnTowerChanged -= OnTowerOrSocietyChanged;
+            var soc = app.GetSocietyController();
+            if (soc != null) soc.OnSocietyChanged -= MarkSunlightAuditDirty;
+        }
         CloseCatalogTray();
         if (previewStageRoot != null) Destroy(previewStageRoot);
+    }
+
+    void OnTowerOrSocietyChanged(int totalFloors, int activeFloorIndex)
+    {
+        sunlightAuditDirty = true;
+    }
+
+    void MarkSunlightAuditDirty()
+    {
+        sunlightAuditDirty = true;
     }
     #endregion
 
@@ -1336,12 +1368,13 @@ public class EditorUIManager : MonoBehaviour
     void OnCameraModeChanged(InteriorPrototype.CameraMode mode)
     {
         bool wt = mode == InteriorPrototype.CameraMode.Walkthrough;
-        if (wt) CloseCatalogTray();
+        bool overview = mode == InteriorPrototype.CameraMode.TowerOverview;
+        if (wt || overview) CloseCatalogTray();
         if (topBar != null) topBar.gameObject.SetActive(!wt);
         if (modeSidebar != null) modeSidebar.gameObject.SetActive(!wt);
         if (modeContent != null) modeContent.gameObject.SetActive(!wt);
         if (bottomHelpBar != null) bottomHelpBar.gameObject.SetActive(!wt);
-        if (inspectorPanel != null && wt) inspectorPanel.gameObject.SetActive(false);
+        if (inspectorPanel != null && (wt || overview)) inspectorPanel.gameObject.SetActive(false);
         if (walkthroughHudBar != null) walkthroughHudBar.gameObject.SetActive(wt);
     }
 
@@ -1563,6 +1596,31 @@ public class EditorUIManager : MonoBehaviour
             var mode = app.CycleCeilingRenderMode();
             ShowToast("Ceiling: " + mode);
         }
+        else if (Input.GetKeyDown(KeyCode.O))
+        {
+            app.ToggleTowerOverview();
+            ShowToast(app.IsTowerOverviewActive ? "Tower Overview" : "Orbit View");
+        }
+        else if (Input.GetKeyDown(KeyCode.PageUp))
+        {
+            var ts = app.GetTowerStacker();
+            if (ts != null && ts.ActiveFloorIndex < ts.TotalFloors - 1)
+            {
+                ts.SetActiveFloor(ts.ActiveFloorIndex + 1);
+                app.CommitProjectState();
+                ShowToast(string.Format("Floor {0} / {1}", ts.ActiveFloorIndex + 1, ts.TotalFloors));
+            }
+        }
+        else if (Input.GetKeyDown(KeyCode.PageDown))
+        {
+            var ts = app.GetTowerStacker();
+            if (ts != null && ts.ActiveFloorIndex > 0)
+            {
+                ts.SetActiveFloor(ts.ActiveFloorIndex - 1);
+                app.CommitProjectState();
+                ShowToast(string.Format("Floor {0} / {1}", ts.ActiveFloorIndex + 1, ts.TotalFloors));
+            }
+        }
     }
 
     static string FormatDayOfYear(int dayOfYear)
@@ -1600,20 +1658,81 @@ public class EditorUIManager : MonoBehaviour
         return new Rect(Screen.width - w - 12f, Screen.height - h - 44f, w, h);
     }
 
+    bool IsTowerDevHudVisible()
+    {
+        if (!showTowerDevHud || app == null || app.planEditing) return false;
+        if (app.IsWalkthroughActive)
+        {
+            var wt = app.GetWalkthroughController();
+            if (wt != null && wt.IsCursorLocked) return false;
+        }
+        return app.GetTowerStacker() != null;
+    }
+
+    Rect GetTowerDevHudRect()
+    {
+        float bottomY = IsSunDevHudVisible() ? (GetSunDevHudRect().y - 8f) : (Screen.height - 44f);
+        if (towerHudCollapsed)
+            return new Rect(Screen.width - 116f, bottomY - 24f, 104f, 24f);
+        const float w = 470f;
+        const float h = 122f;
+        return new Rect(Screen.width - w - 12f, bottomY - h, w, h);
+    }
+
     public bool IsPointerOverSunDevHud(Vector2 inputMousePosition)
     {
-        if (!IsSunDevHudVisible()) return false;
+        bool sunVis = IsSunDevHudVisible();
+        bool towerVis = IsTowerDevHudVisible();
+        if (!sunVis && !towerVis) return false;
         if (GUIUtility.hotControl != 0) return true;
         Vector2 guiPos = new Vector2(inputMousePosition.x, Screen.height - inputMousePosition.y);
-        return GetSunDevHudRect().Contains(guiPos);
+        if (sunVis && GetSunDevHudRect().Contains(guiPos)) return true;
+        if (towerVis && GetTowerDevHudRect().Contains(guiPos)) return true;
+        return false;
+    }
+
+    void RefreshCachedSunlightAuditIfNeeded(SunlightController sun, TowerStacker ts, SocietyLayoutController soc)
+    {
+        if (sun == null || ts == null) return;
+        string preset = soc != null ? soc.ActivePreset : "ClearPlot";
+        string key = string.Format("{0}|{1}|{2:F2}|{3}|{4}|{5}|{6:F1}",
+            ts.TotalFloors, ts.ActiveFloorIndex, ts.FloorToFloorHeight,
+            preset, sun.DayOfYear, sun.CityPreset, sun.NorthOffsetDegrees);
+        if (!sunlightAuditDirty && key == lastAuditKey) return;
+
+        lastAuditKey = key;
+        sunlightAuditDirty = false;
+        var audit = SunlightAuditUtility.EvaluateActiveFloorSunlight(
+            sun,
+            app.GetActivePlan(),
+            app.GetRoomWidth(),
+            app.GetRoomDepth(),
+            ts.ActiveFloorIndex,
+            ts.TotalFloors);
+        cachedSunlightSummary = audit != null && !string.IsNullOrEmpty(audit.summaryText)
+            ? audit.summaryText
+            : "Sunlight audit unavailable";
     }
 
     void OnGUI()
     {
-        if (!IsSunDevHudVisible()) return;
-        var sun = app.GetComponent<SunlightController>();
-        if (sun == null) return;
+        bool sunVis = IsSunDevHudVisible();
+        bool towerVis = IsTowerDevHudVisible();
+        if (!sunVis && !towerVis) return;
 
+        var sun = app.GetComponent<SunlightController>();
+        if (sunVis && sun != null)
+        {
+            DrawSunDevHud(sun);
+        }
+        if (towerVis)
+        {
+            DrawTowerSocietyDevHud(sun);
+        }
+    }
+
+    void DrawSunDevHud(SunlightController sun)
+    {
         Rect area = GetSunDevHudRect();
 
         if (sunHudCollapsed)
@@ -1660,6 +1779,76 @@ public class EditorUIManager : MonoBehaviour
         if (GUILayout.Button(sun.IsAnimating ? "Pause" : "Play")) { sun.ToggleAnimation(!sun.IsAnimating); }
         if (GUILayout.Button("Ceil")) { app.CycleCeilingRenderMode(); }
         GUILayout.EndHorizontal();
+
+        GUILayout.EndArea();
+    }
+
+    void DrawTowerSocietyDevHud(SunlightController sun)
+    {
+        var ts = app.GetTowerStacker();
+        if (ts == null) return;
+        var soc = app.GetSocietyController();
+
+        Rect area = GetTowerDevHudRect();
+        if (towerHudCollapsed)
+        {
+            if (GUI.Button(area, "+ Tower"))
+            {
+                towerHudCollapsed = false;
+            }
+            return;
+        }
+
+        RefreshCachedSunlightAuditIfNeeded(sun, ts, soc);
+
+        GUILayout.BeginArea(area, GUI.skin.box);
+
+        GUILayout.BeginHorizontal();
+        GUILayout.Label(string.Format("Tower & Society | Floor {0}/{1}", ts.ActiveFloorIndex + 1, ts.TotalFloors));
+        if (GUILayout.Button("1", GUILayout.Width(28f))) { ts.SetTotalFloors(1); app.CommitProjectState(); }
+        if (GUILayout.Button("10", GUILayout.Width(30f))) { ts.SetTotalFloors(10); app.CommitProjectState(); }
+        if (GUILayout.Button("25", GUILayout.Width(30f))) { ts.SetTotalFloors(25); app.CommitProjectState(); }
+        if (GUILayout.Button("40", GUILayout.Width(30f))) { ts.SetTotalFloors(40); app.CommitProjectState(); }
+        if (GUILayout.Button("-", GUILayout.Width(22f))) towerHudCollapsed = true;
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("Floors", GUILayout.Width(42f));
+        int newTotal = Mathf.RoundToInt(GUILayout.HorizontalSlider(ts.TotalFloors, TowerStacker.MinFloors, TowerStacker.MaxFloors, GUILayout.Width(135f)));
+        if (newTotal != ts.TotalFloors)
+        {
+            ts.SetTotalFloors(newTotal);
+            towerSliderDragging = true;
+        }
+        GUILayout.Label("Active", GUILayout.Width(42f));
+        int curFloor1 = ts.ActiveFloorIndex + 1;
+        int newFloor1 = Mathf.RoundToInt(GUILayout.HorizontalSlider(curFloor1, 1, Mathf.Max(1, ts.TotalFloors)));
+        if (newFloor1 != curFloor1)
+        {
+            ts.SetActiveFloor(newFloor1 - 1);
+            towerSliderDragging = true;
+        }
+        if (towerSliderDragging && Event.current.type == EventType.MouseUp)
+        {
+            towerSliderDragging = false;
+            app.CommitProjectState();
+        }
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        string presetLabel = soc != null ? soc.ActivePreset : "ClearPlot";
+        if (GUILayout.Button("Society: " + presetLabel) && soc != null)
+        {
+            soc.CycleSocietyPreset();
+            app.CommitProjectState();
+        }
+        if (GUILayout.Button(app.IsTowerOverviewActive ? "Exit Tower View (O)" : "Tower View (O)", GUILayout.Width(145f)))
+        {
+            app.ToggleTowerOverview();
+        }
+        GUILayout.EndHorizontal();
+
+        GUILayout.Label(cachedSunlightSummary);
 
         GUILayout.EndArea();
     }
