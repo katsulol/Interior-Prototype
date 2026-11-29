@@ -95,6 +95,11 @@ public class EditorUIManager : MonoBehaviour
 
     Font uiFont;
 
+    // Minimal temporary Phase 1 Sunlight Dev HUD (no uGUI redesign)
+    public bool showSunDevHud = true;
+    bool sunHudCollapsed;
+    bool sunSliderDragging;
+
     void Awake()
     {
         app = GetComponent<InteriorPrototype>();
@@ -1182,6 +1187,8 @@ public class EditorUIManager : MonoBehaviour
 
     void Update()
     {
+        HandleSunlightDevHotkeys();
+
         if (canvasObj == null) return;
 
         canvasObj.SetActive(app.useUGUI && !app.planEditing);
@@ -1295,5 +1302,120 @@ public class EditorUIManager : MonoBehaviour
                 helpText.text = "WASD / Arrows: Pan | Q/E: Rotate view | Right-Drag: Orbit | Middle-Drag: Pan | Scroll: Zoom | Shift: Freehand";
             }
         }
+    }
+
+    bool IsInputFieldFocused()
+    {
+        if (GUIUtility.keyboardControl != 0) return true;
+        var es = EventSystem.current;
+        if (es != null && es.currentSelectedGameObject != null)
+        {
+            if (es.currentSelectedGameObject.GetComponent<InputField>() != null) return true;
+        }
+        return false;
+    }
+
+    void HandleSunlightDevHotkeys()
+    {
+        if (app == null || app.planEditing || IsInputFieldFocused()) return;
+
+        var sun = app.GetComponent<SunlightController>();
+        bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+
+        if (Input.GetKeyDown(KeyCode.LeftBracket) && sun != null)
+        {
+            if (shift) sun.SetNorthOffset(sun.NorthOffsetDegrees - 15f);
+            else sun.StepTimeMinutes(-30f);
+            app.CommitProjectState();
+        }
+        else if (Input.GetKeyDown(KeyCode.RightBracket) && sun != null)
+        {
+            if (shift) sun.SetNorthOffset(sun.NorthOffsetDegrees + 15f);
+            else sun.StepTimeMinutes(30f);
+            app.CommitProjectState();
+        }
+        else if (Input.GetKeyDown(KeyCode.T) && sun != null)
+        {
+            sun.ToggleAnimation(!sun.IsAnimating);
+            ShowToast(sun.IsAnimating ? "Sun timelapse: Playing" : "Sun timelapse: Paused");
+        }
+        else if (Input.GetKeyDown(KeyCode.C))
+        {
+            var mode = app.CycleCeilingRenderMode();
+            ShowToast("Ceiling: " + mode);
+        }
+    }
+
+    static string FormatDayOfYear(int dayOfYear)
+    {
+        int clamped = Mathf.Clamp(dayOfYear, 1, 365);
+        var dt = new DateTime(2025, 1, 1).AddDays(clamped - 1);
+        return dt.ToString("MMM dd");
+    }
+
+    static string FormatHours(float hours)
+    {
+        float h = Mathf.Repeat(hours, 24f);
+        int hh = Mathf.FloorToInt(h);
+        int mm = Mathf.FloorToInt((h - hh) * 60f);
+        return string.Format("{0:00}:{1:00}", hh, mm);
+    }
+
+    void OnGUI()
+    {
+        if (!showSunDevHud || app == null || app.planEditing) return;
+        var sun = app.GetComponent<SunlightController>();
+        if (sun == null) return;
+
+        if (sunHudCollapsed)
+        {
+            if (GUI.Button(new Rect(Screen.width - 92f, Screen.height - 72f, 80f, 24f), "+ Sun"))
+            {
+                sunHudCollapsed = false;
+            }
+            return;
+        }
+
+        const float w = 470f;
+        const float h = 92f;
+        Rect area = new Rect(Screen.width - w - 12f, Screen.height - h - 44f, w, h);
+
+        GUILayout.BeginArea(area, GUI.skin.box);
+
+        var cur = sun.CurrentSun;
+        GUILayout.BeginHorizontal();
+        GUILayout.Label(string.Format("{0} | {1} | {2} | Elev: {3:F0}° Az: {4:F0}° | N: {5:F0}° | Ceil: {6}",
+            sun.CityPreset, FormatDayOfYear(sun.DayOfYear), FormatHours(sun.TimeOfDayHours),
+            cur.elevationDeg, cur.azimuthDeg, sun.NorthOffsetDegrees, app.GetCeilingRenderMode()));
+        if (GUILayout.Button("-", GUILayout.Width(22f))) sunHudCollapsed = true;
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("Time", GUILayout.Width(34f));
+        float newTime = GUILayout.HorizontalSlider(sun.TimeOfDayHours, 5.0f, 19.5f);
+        if (Mathf.Abs(newTime - sun.TimeOfDayHours) > 0.005f)
+        {
+            sun.SetTimeOfDay(newTime);
+            sunSliderDragging = true;
+        }
+        if (sunSliderDragging && Event.current.type == EventType.MouseUp)
+        {
+            sunSliderDragging = false;
+            app.CommitProjectState();
+        }
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        if (GUILayout.Button("Summer")) { sun.SetSeasonPreset("Summer"); app.CommitProjectState(); }
+        if (GUILayout.Button("Equinox")) { sun.SetSeasonPreset("Equinox"); app.CommitProjectState(); }
+        if (GUILayout.Button("Winter")) { sun.SetSeasonPreset("Winter"); app.CommitProjectState(); }
+        if (GUILayout.Button("City")) { sun.CycleCityPreset(); app.CommitProjectState(); }
+        if (GUILayout.Button("N-15°")) { sun.SetNorthOffset(sun.NorthOffsetDegrees - 15f); app.CommitProjectState(); }
+        if (GUILayout.Button("N+15°")) { sun.SetNorthOffset(sun.NorthOffsetDegrees + 15f); app.CommitProjectState(); }
+        if (GUILayout.Button(sun.IsAnimating ? "Pause" : "Play")) { sun.ToggleAnimation(!sun.IsAnimating); }
+        if (GUILayout.Button("Ceil")) { app.CycleCeilingRenderMode(); }
+        GUILayout.EndHorizontal();
+
+        GUILayout.EndArea();
     }
 }

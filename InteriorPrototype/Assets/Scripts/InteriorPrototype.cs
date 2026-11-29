@@ -14,7 +14,15 @@ public partial class InteriorPrototype : MonoBehaviour
         Wall,
         Railing,
         Furniture,
-        Preview
+        Preview,
+        Ceiling
+    }
+
+    public enum CeilingRenderMode
+    {
+        ShadowsOnly,
+        Visible,
+        Off
     }
 
     public class SurfaceClassifier : MonoBehaviour
@@ -52,6 +60,8 @@ public partial class InteriorPrototype : MonoBehaviour
     readonly List<Item> items = new List<Item>();
     readonly List<Renderer> wallFaces = new List<Renderer>();
     readonly List<GameObject> walls = new List<GameObject>();
+    readonly List<Renderer> ceilingRenderers = new List<Renderer>();
+    CeilingRenderMode ceilingMode = CeilingRenderMode.ShadowsOnly;
     readonly List<Material> ownedMaterials = new List<Material>();
     readonly Color[] palette = { new Color(.88f,.85f,.77f), new Color(.28f,.48f,.56f), new Color(.62f,.35f,.29f), new Color(.38f,.52f,.37f), Color.white, new Color(.2f,.22f,.26f) };
     Camera cam;
@@ -104,7 +114,7 @@ public partial class InteriorPrototype : MonoBehaviour
         foreach (var it in items) Destroy(it.root);
         items.Clear(); selected = null;
         foreach (var g in building) if (g != null) Destroy(g);
-        building.Clear(); walls.Clear(); wallFaces.Clear();
+        building.Clear(); walls.Clear(); wallFaces.Clear(); ceilingRenderers.Clear();
         Width = plan.width; Depth = plan.depth; Height = plan.height;
         var previous = new HashSet<Transform>(); foreach (Transform t in transform) previous.Add(t);
 
@@ -164,6 +174,18 @@ public partial class InteriorPrototype : MonoBehaviour
 
         // 3. Build Balconies & Railings
         BuildBalconies(plan);
+
+        // 4. Build Ceiling Slabs (Interior floor areas ONLY — never over Balcony/Terrace/Patio)
+        foreach (var fa in plan.floorAreas)
+        {
+            if (fa == null || fa.type != "Interior") continue;
+            Vector3 ceilPos = new Vector3(fa.rect.center.x, fa.elevation + plan.height + 0.1f, fa.rect.center.y);
+            Vector3 ceilSize = new Vector3(fa.rect.width + plan.thickness, 0.2f, fa.rect.height + plan.thickness);
+            var ceilObj = Box("Ceiling_" + fa.id, transform, ceilPos, ceilSize, new Color(0.95f, 0.94f, 0.91f), false, SurfaceCategory.Ceiling, "ceiling_" + fa.id, fa.elevation + plan.height, fa.rect);
+            var r = ceilObj.GetComponent<Renderer>();
+            if (r != null) ceilingRenderers.Add(r);
+        }
+        ApplyCeilingRenderMode();
 
         foreach (Transform t in transform) if (!previous.Contains(t)) building.Add(t.gameObject);
         wallsVisible = true;
@@ -335,7 +357,7 @@ public partial class InteriorPrototype : MonoBehaviour
         cam.clearFlags = CameraClearFlags.SolidColor;
         cam.backgroundColor = new Color(.12f, .15f, .18f);
         cam.nearClipPlane = .05f;
-        cam.farClipPlane = 150;
+        cam.farClipPlane = 500;
         RenderSettings.ambientLight = new Color(.4f, .4f, .4f);
 
         currentFocus = targetFocus;
@@ -347,6 +369,12 @@ public partial class InteriorPrototype : MonoBehaviour
         BuildRoom();
         foreach (Transform t in transform) if (!existing.Contains(t)) building.Add(t.gameObject);
         for (int i = 0; i < wallFaces.Count; i++) wallFaces[i].gameObject.name = "sample-face-" + i;
+
+        // Attach headless real-sunlight controller before initial history snapshot
+        if (GetComponent<SunlightController>() == null)
+        {
+            gameObject.AddComponent<SunlightController>();
+        }
 
         InitializeProjectHistory();
 
@@ -389,7 +417,9 @@ public partial class InteriorPrototype : MonoBehaviour
     void Wall(Vector3 pos, Vector3 size, bool alongX, string wallId = null)
     {
         var root = new GameObject("Wall section"); root.transform.SetParent(transform, false); walls.Add(root);
-        Box("Wall core", root.transform, pos, size, palette[0], true, SurfaceCategory.Wall, wallId);
+        var core = Box("Wall core", root.transform, pos, size, palette[0], true, SurfaceCategory.Wall, wallId);
+        var coreRenderer = core.GetComponent<Renderer>();
+        if (coreRenderer != null) coreRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.TwoSided;
         for (int side = -1; side <= 1; side += 2)
         {
             var p = pos; var s = size;
@@ -414,6 +444,11 @@ public partial class InteriorPrototype : MonoBehaviour
         Box("Window lower frame", transform, new Vector3(0, 1.03f, 3), new Vector3(2, .06f, .18f), Color.white, true, SurfaceCategory.Wall);
         Box("Window upper frame", transform, new Vector3(0, 2.17f, 3), new Vector3(2, .06f, .18f), Color.white, true, SurfaceCategory.Wall);
         for (int s = -1; s <= 1; s += 2) Box("Window side frame", transform, new Vector3(s * .97f, 1.6f, 3), new Vector3(.06f, 1.2f, .18f), Color.white, true, SurfaceCategory.Wall);
+
+        var ceilObj = Box("Ceiling", transform, new Vector3(0, Height + 0.1f, 0), new Vector3(Width + 0.15f, 0.2f, Depth + 0.15f), new Color(0.95f, 0.94f, 0.91f), false, SurfaceCategory.Ceiling, "default_interior_ceiling", Height, new Rect(-Width / 2f, -Depth / 2f, Width, Depth));
+        var ceilRenderer = ceilObj.GetComponent<Renderer>();
+        if (ceilRenderer != null) ceilingRenderers.Add(ceilRenderer);
+        ApplyCeilingRenderMode();
     }
 
     static readonly Color SoftWhite = new Color(0.96f, 0.96f, 0.98f, 1f);
@@ -1444,6 +1479,38 @@ public partial class InteriorPrototype : MonoBehaviour
     public string[] GetRotationSnapLabels() => rotSnapLabels;
     public bool GetWallsVisible() => wallsVisible;
     public void SetWallsVisible(bool visible) { wallsVisible = visible; foreach (var w in walls) w.SetActive(wallsVisible); }
+    public CeilingRenderMode GetCeilingRenderMode() => ceilingMode;
+    public void SetCeilingRenderMode(CeilingRenderMode mode) { ceilingMode = mode; ApplyCeilingRenderMode(); }
+    public CeilingRenderMode CycleCeilingRenderMode()
+    {
+        CeilingRenderMode next = (CeilingRenderMode)(((int)ceilingMode + 1) % 3);
+        SetCeilingRenderMode(next);
+        return next;
+    }
+    public IReadOnlyList<Renderer> GetCeilingRenderers() => ceilingRenderers;
+
+    void ApplyCeilingRenderMode()
+    {
+        for (int i = 0; i < ceilingRenderers.Count; i++)
+        {
+            var r = ceilingRenderers[i];
+            if (r == null) continue;
+            switch (ceilingMode)
+            {
+                case CeilingRenderMode.ShadowsOnly:
+                    r.enabled = true;
+                    r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly;
+                    break;
+                case CeilingRenderMode.Visible:
+                    r.enabled = true;
+                    r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On;
+                    break;
+                case CeilingRenderMode.Off:
+                    r.enabled = false;
+                    break;
+            }
+        }
+    }
     public bool GetTopDownView() => topDown;
     public void SetTopDownView(bool td) => topDown = td;
     public void ResetCameraView() { targetFocus = new Vector3(0, 1, 0); targetDistance = 12f; targetYaw = 35f; targetPitch = 48f; }

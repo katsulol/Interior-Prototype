@@ -1,12 +1,15 @@
 ﻿# Complete Project Scripts Archive
-Last updated: 2026-10-16 23:08:10
+Last updated: 2026-11-29 17:03:54
 
 ## Table of Contents
 1. [Assets/Scripts/InteriorPrototype.cs](#1-assetsscriptsinteriorprototypecs)
 2. [Assets/Scripts/InteriorPrototype.Project.cs](#2-assetsscriptsinteriorprototypeprojectcs)
-3. [Assets/Scripts/EditorUIManager.cs](#3-assetssscriptseditoruimanagercs)
-4. [Assets/Scripts/FloorPlanEditor.cs](#4-assetsscriptsfloorplaneditorcs)
-5. [Assets/Editor/SetupPrototypeScene.cs](#5-assetseditorsetupprototypescenecs)
+3. [Assets/Scripts/SolarMath.cs](#3-assetsscriptssolarmathcs)
+4. [Assets/Scripts/SunlightController.cs](#4-assetsscriptssunlightcontrollercs)
+5. [Assets/Scripts/EditorUIManager.cs](#5-assetsscriptseditoruimanagercs)
+6. [Assets/Scripts/FloorPlanEditor.cs](#6-assetsscriptsfloorplaneditorcs)
+7. [Assets/Editor/SetupPrototypeScene.cs](#7-assetseditorsetupprototypescenecs)
+8. [Assets/Editor/Phase1VerifyTools.cs](#8-assetseditorphase1verifytoolscs)
 
 ---
 
@@ -28,7 +31,15 @@ public partial class InteriorPrototype : MonoBehaviour
         Wall,
         Railing,
         Furniture,
-        Preview
+        Preview,
+        Ceiling
+    }
+
+    public enum CeilingRenderMode
+    {
+        ShadowsOnly,
+        Visible,
+        Off
     }
 
     public class SurfaceClassifier : MonoBehaviour
@@ -66,6 +77,8 @@ public partial class InteriorPrototype : MonoBehaviour
     readonly List<Item> items = new List<Item>();
     readonly List<Renderer> wallFaces = new List<Renderer>();
     readonly List<GameObject> walls = new List<GameObject>();
+    readonly List<Renderer> ceilingRenderers = new List<Renderer>();
+    CeilingRenderMode ceilingMode = CeilingRenderMode.ShadowsOnly;
     readonly List<Material> ownedMaterials = new List<Material>();
     readonly Color[] palette = { new Color(.88f,.85f,.77f), new Color(.28f,.48f,.56f), new Color(.62f,.35f,.29f), new Color(.38f,.52f,.37f), Color.white, new Color(.2f,.22f,.26f) };
     Camera cam;
@@ -118,7 +131,7 @@ public partial class InteriorPrototype : MonoBehaviour
         foreach (var it in items) Destroy(it.root);
         items.Clear(); selected = null;
         foreach (var g in building) if (g != null) Destroy(g);
-        building.Clear(); walls.Clear(); wallFaces.Clear();
+        building.Clear(); walls.Clear(); wallFaces.Clear(); ceilingRenderers.Clear();
         Width = plan.width; Depth = plan.depth; Height = plan.height;
         var previous = new HashSet<Transform>(); foreach (Transform t in transform) previous.Add(t);
 
@@ -178,6 +191,18 @@ public partial class InteriorPrototype : MonoBehaviour
 
         // 3. Build Balconies & Railings
         BuildBalconies(plan);
+
+        // 4. Build Ceiling Slabs (Interior floor areas ONLY — never over Balcony/Terrace/Patio)
+        foreach (var fa in plan.floorAreas)
+        {
+            if (fa == null || fa.type != "Interior") continue;
+            Vector3 ceilPos = new Vector3(fa.rect.center.x, fa.elevation + plan.height + 0.1f, fa.rect.center.y);
+            Vector3 ceilSize = new Vector3(fa.rect.width + plan.thickness, 0.2f, fa.rect.height + plan.thickness);
+            var ceilObj = Box("Ceiling_" + fa.id, transform, ceilPos, ceilSize, new Color(0.95f, 0.94f, 0.91f), false, SurfaceCategory.Ceiling, "ceiling_" + fa.id, fa.elevation + plan.height, fa.rect);
+            var r = ceilObj.GetComponent<Renderer>();
+            if (r != null) ceilingRenderers.Add(r);
+        }
+        ApplyCeilingRenderMode();
 
         foreach (Transform t in transform) if (!previous.Contains(t)) building.Add(t.gameObject);
         wallsVisible = true;
@@ -349,7 +374,7 @@ public partial class InteriorPrototype : MonoBehaviour
         cam.clearFlags = CameraClearFlags.SolidColor;
         cam.backgroundColor = new Color(.12f, .15f, .18f);
         cam.nearClipPlane = .05f;
-        cam.farClipPlane = 150;
+        cam.farClipPlane = 500;
         RenderSettings.ambientLight = new Color(.4f, .4f, .4f);
 
         currentFocus = targetFocus;
@@ -361,6 +386,12 @@ public partial class InteriorPrototype : MonoBehaviour
         BuildRoom();
         foreach (Transform t in transform) if (!existing.Contains(t)) building.Add(t.gameObject);
         for (int i = 0; i < wallFaces.Count; i++) wallFaces[i].gameObject.name = "sample-face-" + i;
+
+        // Attach headless real-sunlight controller before initial history snapshot
+        if (GetComponent<SunlightController>() == null)
+        {
+            gameObject.AddComponent<SunlightController>();
+        }
 
         InitializeProjectHistory();
 
@@ -403,7 +434,9 @@ public partial class InteriorPrototype : MonoBehaviour
     void Wall(Vector3 pos, Vector3 size, bool alongX, string wallId = null)
     {
         var root = new GameObject("Wall section"); root.transform.SetParent(transform, false); walls.Add(root);
-        Box("Wall core", root.transform, pos, size, palette[0], true, SurfaceCategory.Wall, wallId);
+        var core = Box("Wall core", root.transform, pos, size, palette[0], true, SurfaceCategory.Wall, wallId);
+        var coreRenderer = core.GetComponent<Renderer>();
+        if (coreRenderer != null) coreRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.TwoSided;
         for (int side = -1; side <= 1; side += 2)
         {
             var p = pos; var s = size;
@@ -428,6 +461,11 @@ public partial class InteriorPrototype : MonoBehaviour
         Box("Window lower frame", transform, new Vector3(0, 1.03f, 3), new Vector3(2, .06f, .18f), Color.white, true, SurfaceCategory.Wall);
         Box("Window upper frame", transform, new Vector3(0, 2.17f, 3), new Vector3(2, .06f, .18f), Color.white, true, SurfaceCategory.Wall);
         for (int s = -1; s <= 1; s += 2) Box("Window side frame", transform, new Vector3(s * .97f, 1.6f, 3), new Vector3(.06f, 1.2f, .18f), Color.white, true, SurfaceCategory.Wall);
+
+        var ceilObj = Box("Ceiling", transform, new Vector3(0, Height + 0.1f, 0), new Vector3(Width + 0.15f, 0.2f, Depth + 0.15f), new Color(0.95f, 0.94f, 0.91f), false, SurfaceCategory.Ceiling, "default_interior_ceiling", Height, new Rect(-Width / 2f, -Depth / 2f, Width, Depth));
+        var ceilRenderer = ceilObj.GetComponent<Renderer>();
+        if (ceilRenderer != null) ceilingRenderers.Add(ceilRenderer);
+        ApplyCeilingRenderMode();
     }
 
     static readonly Color SoftWhite = new Color(0.96f, 0.96f, 0.98f, 1f);
@@ -1458,6 +1496,38 @@ public partial class InteriorPrototype : MonoBehaviour
     public string[] GetRotationSnapLabels() => rotSnapLabels;
     public bool GetWallsVisible() => wallsVisible;
     public void SetWallsVisible(bool visible) { wallsVisible = visible; foreach (var w in walls) w.SetActive(wallsVisible); }
+    public CeilingRenderMode GetCeilingRenderMode() => ceilingMode;
+    public void SetCeilingRenderMode(CeilingRenderMode mode) { ceilingMode = mode; ApplyCeilingRenderMode(); }
+    public CeilingRenderMode CycleCeilingRenderMode()
+    {
+        CeilingRenderMode next = (CeilingRenderMode)(((int)ceilingMode + 1) % 3);
+        SetCeilingRenderMode(next);
+        return next;
+    }
+    public IReadOnlyList<Renderer> GetCeilingRenderers() => ceilingRenderers;
+
+    void ApplyCeilingRenderMode()
+    {
+        for (int i = 0; i < ceilingRenderers.Count; i++)
+        {
+            var r = ceilingRenderers[i];
+            if (r == null) continue;
+            switch (ceilingMode)
+            {
+                case CeilingRenderMode.ShadowsOnly:
+                    r.enabled = true;
+                    r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly;
+                    break;
+                case CeilingRenderMode.Visible:
+                    r.enabled = true;
+                    r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On;
+                    break;
+                case CeilingRenderMode.Off:
+                    r.enabled = false;
+                    break;
+            }
+        }
+    }
     public bool GetTopDownView() => topDown;
     public void SetTopDownView(bool td) => topDown = td;
     public void ResetCameraView() { targetFocus = new Vector3(0, 1, 0); targetDistance = 12f; targetYaw = 35f; targetPitch = 48f; }
@@ -1712,13 +1782,39 @@ using UnityEngine;
 // Partial extension: do NOT attach this file as another component.
 public partial class InteriorPrototype
 {
+    [Serializable]
+    public class SiteEnvironmentData
+    {
+        // Phase 1: Real Sunlight
+        public float latitude = 18.5204f;       // Default: Pune, India
+        public float longitude = 73.8567f;
+        public float timezoneOffsetHours = 5.5f; // IST (UTC+5:30)
+        public int dayOfYear = 172;             // June 21 (Summer Solstice)
+        public float timeOfDayHours = 9.5f;     // 09:30 AM
+        public float northOffsetDegrees = 0f;   // 0° means +Z in Unity = True North
+        public string cityPreset = "Pune";
+
+        // Reserved for Phase 2 (Indoor Lighting)
+        public float indoorAmbientMultiplier = 1f;
+
+        // Reserved for Phase 3 (Tower Stacker)
+        public int totalFloors = 1;
+        public int activeFloorIndex = 0;        // 0-based (0 = Ground / 1st floor)
+        public float floorToFloorHeight = 3.0f;
+
+        // Reserved for Phase 4 (250m Map Surroundings)
+        public bool surroundingsEnabled = false;
+        public float surroundingsRadiusMeters = 250f;
+    }
+
     [Serializable] public class SurfaceState { public string id; public Color color; }
     [Serializable] public class ProjectData
     {
-        public int version = 3;
+        public int version = 4;
         public FloorPlanEditor.Plan layout;
         public List<ItemData> items = new List<ItemData>();
         public List<SurfaceState> surfaces = new List<SurfaceState>();
+        public SiteEnvironmentData environment = new SiteEnvironmentData();
     }
     FloorPlanEditor.Plan activeLayout;
     readonly List<string> undoStates = new List<string>();
@@ -1728,8 +1824,9 @@ public partial class InteriorPrototype
     public bool isDirty;
     float lastAutosaveTime;
     const int HistoryLimit = 50;
-    string FullProjectPath => Path.Combine(Application.persistentDataPath, "interior-project-v3.json");
-    string AutosavePath => Path.Combine(Application.persistentDataPath, "interior-project-v3.autosave.json");
+    string FullProjectPath => Path.Combine(Application.persistentDataPath, "interior-project-v4.json");
+    string LegacyV3ProjectPath => Path.Combine(Application.persistentDataPath, "interior-project-v3.json");
+    string AutosavePath => Path.Combine(Application.persistentDataPath, "interior-project-v4.autosave.json");
 
     public static void EnsureLayoutIds(FloorPlanEditor.Plan plan)
     {
@@ -1773,9 +1870,14 @@ public partial class InteriorPrototype
 
     bool HasCustomLayout(FloorPlanEditor.Plan p) => p != null && ((p.walls != null && p.walls.Count > 0) || (p.balconies != null && p.balconies.Count > 0) || (p.floorAreas != null && p.floorAreas.Count > 1));
 
-    string CaptureProject()
+    public string CaptureProject()
     {
-        var state = new ProjectData { layout = HasCustomLayout(activeLayout) ? activeLayout : null };
+        var sun = GetComponent<SunlightController>();
+        var state = new ProjectData
+        {
+            layout = HasCustomLayout(activeLayout) ? activeLayout : null,
+            environment = sun != null ? sun.ExportState() : new SiteEnvironmentData()
+        };
         var ids = new HashSet<string>();
         foreach (var it in items)
         {
@@ -1845,10 +1947,35 @@ public partial class InteriorPrototype
     static bool Finite(Vector3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
     static bool Finite(Color c) => float.IsFinite(c.r) && float.IsFinite(c.g) && float.IsFinite(c.b) && float.IsFinite(c.a);
 
-    ProjectData ParseProject(string json, bool validateLayout = true)
+    static float SanitizeFinite(float value, float fallback, float min, float max)
+    {
+        if (!float.IsFinite(value)) return fallback;
+        return Mathf.Clamp(value, min, max);
+    }
+
+    static void SanitizeEnvironment(SiteEnvironmentData env)
+    {
+        var def = new SiteEnvironmentData();
+        env.latitude = SanitizeFinite(env.latitude, def.latitude, -89f, 89f);
+        env.longitude = SanitizeFinite(env.longitude, def.longitude, -180f, 180f);
+        env.timezoneOffsetHours = SanitizeFinite(env.timezoneOffsetHours, def.timezoneOffsetHours, -12f, 14f);
+        env.dayOfYear = Mathf.Clamp(env.dayOfYear, 1, 365);
+        env.timeOfDayHours = SanitizeFinite(env.timeOfDayHours, def.timeOfDayHours, 0f, 24f);
+        env.northOffsetDegrees = float.IsFinite(env.northOffsetDegrees) ? Mathf.Repeat(env.northOffsetDegrees, 360f) : def.northOffsetDegrees;
+        if (string.IsNullOrEmpty(env.cityPreset)) env.cityPreset = def.cityPreset;
+        env.indoorAmbientMultiplier = SanitizeFinite(env.indoorAmbientMultiplier, def.indoorAmbientMultiplier, 0f, 4f);
+        env.totalFloors = Mathf.Clamp(env.totalFloors, 1, 60);
+        env.activeFloorIndex = Mathf.Clamp(env.activeFloorIndex, 0, env.totalFloors - 1);
+        env.floorToFloorHeight = SanitizeFinite(env.floorToFloorHeight, def.floorToFloorHeight, 2f, 6f);
+        env.surroundingsRadiusMeters = SanitizeFinite(env.surroundingsRadiusMeters, def.surroundingsRadiusMeters, 10f, 2000f);
+    }
+
+    public ProjectData ParseProject(string json, bool validateLayout = true)
     {
         var state = JsonUtility.FromJson<ProjectData>(json);
-        if (state == null || state.version != 3 || state.items == null || state.surfaces == null) throw new Exception("Unsupported or incomplete project file.");
+        if (state == null || (state.version != 3 && state.version != 4) || state.items == null || state.surfaces == null) throw new Exception("Unsupported or incomplete project file.");
+        if (state.environment == null) state.environment = new SiteEnvironmentData();
+        SanitizeEnvironment(state.environment);
         if (state.layout != null)
         {
             if (state.layout.floorAreas == null) state.layout.floorAreas = new List<FloorPlanEditor.FloorArea>();
@@ -2042,12 +2169,12 @@ public partial class InteriorPrototype
         foreach (var it in items) { it.root.SetActive(false); Destroy(it.root); }
         items.Clear(); selected = null;
         foreach (var g in building) if (g != null) { g.SetActive(false); Destroy(g); }
-        building.Clear(); walls.Clear(); wallFaces.Clear();
+        building.Clear(); walls.Clear(); wallFaces.Clear(); ceilingRenderers.Clear();
         foreach (var mat in ownedMaterials) if (mat != null) Destroy(mat);
         ownedMaterials.Clear();
     }
 
-    void RestoreProject(ProjectData state)
+    public void RestoreProject(ProjectData state)
     {
         // Preserve camera position and angles so undo never jerks the viewport
         Vector3 savedTargetFocus = targetFocus;
@@ -2090,6 +2217,13 @@ public partial class InteriorPrototype
 
         // Respawn furniture
         foreach (var d in state.items) Spawn(Copy(d));
+
+        // Restore site environment / sunlight without snapping camera
+        var sun = GetComponent<SunlightController>();
+        if (sun != null && state.environment != null)
+        {
+            sun.ImportState(state.environment);
+        }
 
         wallsVisible = true;
         paintMode = false;
@@ -2191,8 +2325,9 @@ public partial class InteriorPrototype
         if (moving != null) { message = "Finish or cancel placement before loading."; return; }
         try
         {
-            if (!File.Exists(FullProjectPath)) { message = "No Phase 3 project saved yet."; return; }
-            var state = ParseProject(File.ReadAllText(FullProjectPath), validateLayout: true);
+            string loadPath = File.Exists(FullProjectPath) ? FullProjectPath : LegacyV3ProjectPath;
+            if (!File.Exists(loadPath)) { message = "No saved project found yet."; return; }
+            var state = ParseProject(File.ReadAllText(loadPath), validateLayout: true);
             RestoreProject(state); undoStates.Clear(); redoStates.Clear();
             message = "Full project restored. Undo history starts here.";
             isDirty = false;
@@ -2214,7 +2349,611 @@ public partial class InteriorPrototype
 
 ---
 
-## 3. Assets/Scripts/EditorUIManager.cs
+## 3. Assets/Scripts/SolarMath.cs
+```csharp
+using System;
+using UnityEngine;
+
+/// <summary>
+/// Pure static astronomical solar-position and photometric helper (NOAA Spencer approximation).
+/// Coordinate convention: Unity +Z = True North (when northOffsetDegrees == 0), +X = East, -Z = South, -X = West.
+/// </summary>
+public static class SolarMath
+{
+    public struct SolarResult
+    {
+        public float elevationDeg;
+        public float azimuthDeg;
+        public float adjustedAzimuthDeg;
+        public Vector3 sunDirection;
+        public Quaternion lightRotation;
+        public Color sunColor;
+        public float sunIntensity;
+        public Color ambientColor;
+        public float ambientIntensity;
+        public bool isNight;
+    }
+
+    public readonly struct CityPreset
+    {
+        public readonly string name;
+        public readonly float latitude;
+        public readonly float longitude;
+        public readonly float timezoneOffsetHours;
+
+        public CityPreset(string name, float latitude, float longitude, float timezoneOffsetHours)
+        {
+            this.name = name;
+            this.latitude = latitude;
+            this.longitude = longitude;
+            this.timezoneOffsetHours = timezoneOffsetHours;
+        }
+    }
+
+    public static readonly CityPreset[] CityPresets =
+    {
+        new CityPreset("Pune", 18.5204f, 73.8567f, 5.5f),
+        new CityPreset("Mumbai", 19.0760f, 72.8777f, 5.5f),
+        new CityPreset("Delhi", 28.6139f, 77.2090f, 5.5f),
+        new CityPreset("Bengaluru", 12.9716f, 77.5946f, 5.5f),
+        new CityPreset("Hyderabad", 17.3850f, 78.4867f, 5.5f),
+        new CityPreset("Chennai", 13.0827f, 80.2707f, 5.5f)
+    };
+
+    public static readonly string[] CityNames =
+    {
+        "Pune",
+        "Mumbai",
+        "Delhi",
+        "Bengaluru",
+        "Hyderabad",
+        "Chennai"
+    };
+
+    private static readonly Color TwilightSunColor = new Color(1.0f, 0.5333f, 0.2667f);     // #FF8844
+    private static readonly Color GoldenHourSunColor = new Color(1.0f, 0.6667f, 0.4000f);   // #FFAA66
+    private static readonly Color WarmIvorySunColor = new Color(1.0f, 0.9020f, 0.7608f);    // #FFE6C2
+    private static readonly Color MiddaySunColor = new Color(1.0f, 0.9686f, 0.9176f);       // #FFF7EA
+
+    private static readonly Color NightAmbientColor = new Color(0.2275f, 0.2941f, 0.4000f);   // #3A4B66
+    private static readonly Color GoldenAmbientColor = new Color(0.5490f, 0.4784f, 0.4471f);  // #8C7A72
+    private static readonly Color MorningAmbientColor = new Color(0.7294f, 0.7686f, 0.8235f); // #BAC4D2
+    private static readonly Color MiddayAmbientColor = new Color(0.8235f, 0.8627f, 0.9098f);  // #D2DCE8
+
+    public static bool TryGetCityPreset(string cityName, out CityPreset preset)
+    {
+        int idx = GetCityPresetIndex(cityName);
+        if (idx >= 0)
+        {
+            preset = CityPresets[idx];
+            return true;
+        }
+
+        preset = default;
+        return false;
+    }
+
+    public static CityPreset GetCityPresetOrDefault(string cityName)
+    {
+        return TryGetCityPreset(cityName, out CityPreset preset) ? preset : CityPresets[0];
+    }
+
+    public static int GetCityPresetIndex(string cityName)
+    {
+        if (string.IsNullOrWhiteSpace(cityName))
+            return -1;
+
+        for (int i = 0; i < CityPresets.Length; i++)
+        {
+            if (string.Equals(CityPresets[i].name, cityName.Trim(), StringComparison.OrdinalIgnoreCase))
+                return i;
+        }
+
+        return -1;
+    }
+
+    public static SolarResult Calculate(
+        float latitudeDeg,
+        float longitudeDeg,
+        float timezoneOffsetHours,
+        int dayOfYear,
+        float localTimeHours,
+        float northOffsetDegrees = 0f)
+    {
+        double latDeg = Mathf.Clamp(float.IsFinite(latitudeDeg) ? latitudeDeg : 18.5204f, -89.999f, 89.999f);
+        double lonDeg = float.IsFinite(longitudeDeg) ? longitudeDeg : 73.8567f;
+        double tzHours = float.IsFinite(timezoneOffsetHours) ? timezoneOffsetHours : 5.5f;
+        int doy = Mathf.Clamp(dayOfYear, 1, 365);
+        double localHours = float.IsFinite(localTimeHours) ? localTimeHours : 12.0;
+        float northOffset = float.IsFinite(northOffsetDegrees) ? northOffsetDegrees : 0f;
+
+        // 1. Fractional year (gamma) in radians
+        double gamma = (2.0 * Math.PI / 365.0) * (doy - 1.0 + (localHours - 12.0) / 24.0);
+
+        // 2. NOAA Spencer Equation of Time (minutes) and Solar Declination (radians)
+        double eqTime = 229.18 * (
+            0.000075
+            + 0.001868 * Math.Cos(gamma)
+            - 0.032077 * Math.Sin(gamma)
+            - 0.014615 * Math.Cos(2.0 * gamma)
+            - 0.040849 * Math.Sin(2.0 * gamma));
+
+        double decl =
+            0.006918
+            - 0.399912 * Math.Cos(gamma)
+            + 0.070257 * Math.Sin(gamma)
+            - 0.006758 * Math.Cos(2.0 * gamma)
+            + 0.000907 * Math.Sin(2.0 * gamma)
+            - 0.002697 * Math.Cos(3.0 * gamma)
+            + 0.001480 * Math.Sin(3.0 * gamma);
+
+        // 3. True Solar Time (minutes)
+        double timeOffset = eqTime + 4.0 * lonDeg - 60.0 * tzHours;
+        double tst = localHours * 60.0 + timeOffset;
+
+        // 4. Hour Angle (degrees)
+        double haDeg = (tst / 4.0) - 180.0;
+
+        // 5. Solar Elevation and Azimuth (clockwise from True North: 0=N, 90=E, 180=S, 270=W)
+        const double degToRad = Math.PI / 180.0;
+        const double radToDeg = 180.0 / Math.PI;
+
+        double latRad = latDeg * degToRad;
+        double haRad = haDeg * degToRad;
+
+        double sinLat = Math.Sin(latRad);
+        double cosLat = Math.Cos(latRad);
+        double sinDecl = Math.Sin(decl);
+        double cosDecl = Math.Cos(decl);
+        double sinHa = Math.Sin(haRad);
+        double cosHa = Math.Cos(haRad);
+
+        // Local ENU unit vector toward sun (singularity-free at poles and zenith)
+        double sinEl = sinLat * sinDecl + cosLat * cosDecl * cosHa;
+        float clampedSinEl = Mathf.Clamp((float)sinEl, -1f, 1f);
+        float elevationDeg = Mathf.Asin(clampedSinEl) * Mathf.Rad2Deg;
+
+        double east = -cosDecl * sinHa;
+        double north = sinDecl * cosLat - cosDecl * sinLat * cosHa;
+        double azDegRaw = (Math.Abs(east) < 1e-9 && Math.Abs(north) < 1e-9)
+            ? 0.0
+            : Math.Atan2(east, north) * radToDeg;
+
+        float azimuthDeg = Mathf.Repeat((float)azDegRaw, 360f);
+        float adjustedAzimuthDeg = Mathf.Repeat(azimuthDeg + northOffset, 360f);
+
+        // 6. Unity world direction toward sun (+Z = North, +X = East, +Y = Up)
+        float elRad = elevationDeg * Mathf.Deg2Rad;
+        float adjAzRad = adjustedAzimuthDeg * Mathf.Deg2Rad;
+        float cosEl = Mathf.Cos(elRad);
+
+        Vector3 sunDirection = new Vector3(
+            cosEl * Mathf.Sin(adjAzRad),
+            Mathf.Sin(elRad),
+            cosEl * Mathf.Cos(adjAzRad));
+
+        if (sunDirection.sqrMagnitude > 1e-8f)
+            sunDirection.Normalize();
+        else
+            sunDirection = Vector3.up;
+
+        // Directional light shines from sun toward origin (-sunDirection)
+        Vector3 lightForward = -sunDirection;
+        Vector3 upHint = Mathf.Abs(lightForward.y) > 0.9995f ? Vector3.forward : Vector3.up;
+        Quaternion lightRotation = Quaternion.LookRotation(lightForward, upHint);
+
+        // 7. Photometric appearance
+        var appearance = EvaluateSunAppearance(elevationDeg);
+
+        return new SolarResult
+        {
+            elevationDeg = elevationDeg,
+            azimuthDeg = azimuthDeg,
+            adjustedAzimuthDeg = adjustedAzimuthDeg,
+            sunDirection = sunDirection,
+            lightRotation = lightRotation,
+            sunColor = appearance.sunColor,
+            sunIntensity = appearance.sunIntensity,
+            ambientColor = appearance.ambientColor,
+            ambientIntensity = appearance.ambientIntensity,
+            isNight = elevationDeg < -2f
+        };
+    }
+
+    public static (Color sunColor, float sunIntensity, Color ambientColor, float ambientIntensity) EvaluateSunAppearance(float elevationDeg)
+    {
+        if (!float.IsFinite(elevationDeg) || elevationDeg < -2f)
+        {
+            return (TwilightSunColor, 0f, NightAmbientColor, 0.08f);
+        }
+
+        if (elevationDeg < 0f)
+        {
+            float t = Mathf.InverseLerp(-2f, 0f, elevationDeg);
+            return (
+                Color.Lerp(TwilightSunColor, GoldenHourSunColor, t),
+                Mathf.Lerp(0f, 0.15f, t),
+                Color.Lerp(NightAmbientColor, GoldenAmbientColor, t),
+                Mathf.Lerp(0.08f, 0.16f, t));
+        }
+
+        if (elevationDeg < 12f)
+        {
+            float t = Mathf.InverseLerp(0f, 12f, elevationDeg);
+            return (
+                Color.Lerp(GoldenHourSunColor, WarmIvorySunColor, t),
+                Mathf.Lerp(0.15f, 1.4f, t),
+                Color.Lerp(GoldenAmbientColor, MorningAmbientColor, t),
+                Mathf.Lerp(0.16f, 0.20f, t));
+        }
+
+        if (elevationDeg < 35f)
+        {
+            float t = Mathf.InverseLerp(12f, 35f, elevationDeg);
+            return (
+                Color.Lerp(WarmIvorySunColor, MiddaySunColor, t),
+                Mathf.Lerp(1.4f, 2.4f, t),
+                Color.Lerp(MorningAmbientColor, MiddayAmbientColor, t),
+                Mathf.Lerp(0.20f, 0.24f, t));
+        }
+
+        float middayT = Mathf.InverseLerp(35f, 75f, elevationDeg);
+        return (
+            MiddaySunColor,
+            Mathf.Lerp(2.4f, 2.8f, middayT),
+            MiddayAmbientColor,
+            Mathf.Lerp(0.24f, 0.28f, middayT));
+    }
+}
+
+```
+
+---
+
+## 4. Assets/Scripts/SunlightController.cs
+```csharp
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+/// <summary>
+/// Headless MonoBehaviour driving the scene's Directional Light, ambient/sky response,
+/// city/season presets, animated timelapse, and a subtle non-colliding North compass gizmo.
+/// </summary>
+public class SunlightController : MonoBehaviour
+{
+    public event Action<SolarMath.SolarResult> OnSunUpdated;
+
+    readonly InteriorPrototype.SiteEnvironmentData state = new InteriorPrototype.SiteEnvironmentData();
+    SolarMath.SolarResult currentSun;
+    Light sunLight;
+
+    bool animating;
+    float animHoursPerSecond = 1.5f;
+
+    GameObject compassRoot;
+    readonly List<Material> ownedMaterials = new List<Material>();
+
+    public SolarMath.SolarResult CurrentSun => currentSun;
+    public bool IsAnimating => animating;
+    public float TimeOfDayHours => state.timeOfDayHours;
+    public int DayOfYear => state.dayOfYear;
+    public float NorthOffsetDegrees => state.northOffsetDegrees;
+    public string CityPreset => state.cityPreset;
+    public Light SunLight => sunLight;
+
+    void Awake()
+    {
+        EnsureSunLight();
+        BuildNorthCompass();
+        ApplySun();
+    }
+
+    void Update()
+    {
+        if (!animating) return;
+
+        float next = state.timeOfDayHours + animHoursPerSecond * Time.deltaTime;
+        if (next > 19f) next = 6f + (next - 19f);
+        if (next < 6f) next = 6f;
+        state.timeOfDayHours = next;
+        ApplySun();
+    }
+
+    public void SetTimeOfDay(float hours)
+    {
+        if (!float.IsFinite(hours)) return;
+        state.timeOfDayHours = Mathf.Clamp(hours, 0f, 24f);
+        ApplySun();
+    }
+
+    public void StepTimeMinutes(float deltaMinutes)
+    {
+        if (!float.IsFinite(deltaMinutes)) return;
+        float next = state.timeOfDayHours + (deltaMinutes / 60f);
+        state.timeOfDayHours = Mathf.Repeat(next, 24f);
+        ApplySun();
+    }
+
+    public void SetDayOfYear(int dayOfYear)
+    {
+        state.dayOfYear = Mathf.Clamp(dayOfYear, 1, 365);
+        ApplySun();
+    }
+
+    public void SetSeasonPreset(string season)
+    {
+        if (string.IsNullOrEmpty(season)) return;
+        switch (season.Trim().ToLowerInvariant())
+        {
+            case "summer":
+                SetDayOfYear(172); // Jun 21
+                break;
+            case "equinox":
+            case "spring":
+            case "autumn":
+                SetDayOfYear(80);  // Mar 21
+                break;
+            case "winter":
+                SetDayOfYear(355); // Dec 21
+                break;
+        }
+    }
+
+    public void SetLocation(float lat, float lon, float tzOffset, string label = "Custom")
+    {
+        if (float.IsFinite(lat)) state.latitude = Mathf.Clamp(lat, -89f, 89f);
+        if (float.IsFinite(lon)) state.longitude = Mathf.Clamp(lon, -180f, 180f);
+        if (float.IsFinite(tzOffset)) state.timezoneOffsetHours = Mathf.Clamp(tzOffset, -12f, 14f);
+        state.cityPreset = string.IsNullOrEmpty(label) ? "Custom" : label;
+        ApplySun();
+    }
+
+    public void SetCityPreset(string cityName)
+    {
+        var preset = SolarMath.GetCityPresetOrDefault(cityName);
+        state.latitude = preset.latitude;
+        state.longitude = preset.longitude;
+        state.timezoneOffsetHours = preset.timezoneOffsetHours;
+        state.cityPreset = preset.name;
+        ApplySun();
+    }
+
+    public void CycleCityPreset()
+    {
+        int idx = SolarMath.GetCityPresetIndex(state.cityPreset);
+        int next = (idx + 1) % SolarMath.CityNames.Length;
+        SetCityPreset(SolarMath.CityNames[next]);
+    }
+
+    public void SetNorthOffset(float degrees)
+    {
+        if (!float.IsFinite(degrees)) return;
+        state.northOffsetDegrees = Mathf.Repeat(degrees, 360f);
+        ApplySun();
+    }
+
+    public void ToggleAnimation(bool playing, float hoursPerSecond = 1.5f)
+    {
+        animating = playing;
+        if (float.IsFinite(hoursPerSecond) && hoursPerSecond > 0f)
+        {
+            animHoursPerSecond = hoursPerSecond;
+        }
+        if (animating && (state.timeOfDayHours < 6f || state.timeOfDayHours > 19f))
+        {
+            state.timeOfDayHours = 6f;
+            ApplySun();
+        }
+    }
+
+    public InteriorPrototype.SiteEnvironmentData ExportState()
+    {
+        return new InteriorPrototype.SiteEnvironmentData
+        {
+            latitude = state.latitude,
+            longitude = state.longitude,
+            timezoneOffsetHours = state.timezoneOffsetHours,
+            dayOfYear = state.dayOfYear,
+            timeOfDayHours = state.timeOfDayHours,
+            northOffsetDegrees = state.northOffsetDegrees,
+            cityPreset = state.cityPreset,
+            indoorAmbientMultiplier = state.indoorAmbientMultiplier,
+            totalFloors = state.totalFloors,
+            activeFloorIndex = state.activeFloorIndex,
+            floorToFloorHeight = state.floorToFloorHeight,
+            surroundingsEnabled = state.surroundingsEnabled,
+            surroundingsRadiusMeters = state.surroundingsRadiusMeters
+        };
+    }
+
+    public void ImportState(InteriorPrototype.SiteEnvironmentData data)
+    {
+        if (data == null) return;
+        if (float.IsFinite(data.latitude)) state.latitude = Mathf.Clamp(data.latitude, -89f, 89f);
+        if (float.IsFinite(data.longitude)) state.longitude = Mathf.Clamp(data.longitude, -180f, 180f);
+        if (float.IsFinite(data.timezoneOffsetHours)) state.timezoneOffsetHours = Mathf.Clamp(data.timezoneOffsetHours, -12f, 14f);
+        state.dayOfYear = Mathf.Clamp(data.dayOfYear, 1, 365);
+        if (float.IsFinite(data.timeOfDayHours)) state.timeOfDayHours = Mathf.Clamp(data.timeOfDayHours, 0f, 24f);
+        if (float.IsFinite(data.northOffsetDegrees)) state.northOffsetDegrees = Mathf.Repeat(data.northOffsetDegrees, 360f);
+        state.cityPreset = string.IsNullOrEmpty(data.cityPreset) ? "Pune" : data.cityPreset;
+        if (float.IsFinite(data.indoorAmbientMultiplier)) state.indoorAmbientMultiplier = Mathf.Clamp(data.indoorAmbientMultiplier, 0f, 4f);
+        state.totalFloors = Mathf.Clamp(data.totalFloors, 1, 60);
+        state.activeFloorIndex = Mathf.Clamp(data.activeFloorIndex, 0, state.totalFloors - 1);
+        if (float.IsFinite(data.floorToFloorHeight)) state.floorToFloorHeight = Mathf.Clamp(data.floorToFloorHeight, 2f, 6f);
+        state.surroundingsEnabled = data.surroundingsEnabled;
+        if (float.IsFinite(data.surroundingsRadiusMeters)) state.surroundingsRadiusMeters = Mathf.Clamp(data.surroundingsRadiusMeters, 10f, 2000f);
+
+        ApplySun();
+    }
+
+    void EnsureSunLight()
+    {
+        if (sunLight != null) return;
+
+        var lights = FindObjectsByType<Light>();
+        for (int i = 0; i < lights.Length; i++)
+        {
+            if (lights[i] != null && lights[i].type == LightType.Directional)
+            {
+                sunLight = lights[i];
+                break;
+            }
+        }
+
+        if (sunLight == null)
+        {
+            var obj = new GameObject("Sun Directional Light");
+            sunLight = obj.AddComponent<Light>();
+            sunLight.type = LightType.Directional;
+        }
+
+        sunLight.shadows = LightShadows.Soft;
+        sunLight.shadowStrength = 1.0f;
+        sunLight.shadowBias = 0.02f;
+        sunLight.shadowNormalBias = 0.08f;
+        sunLight.shadowNearPlane = 0.1f;
+    }
+
+    void ApplySun()
+    {
+        EnsureSunLight();
+
+        currentSun = SolarMath.Calculate(
+            state.latitude,
+            state.longitude,
+            state.timezoneOffsetHours,
+            state.dayOfYear,
+            state.timeOfDayHours,
+            state.northOffsetDegrees);
+
+        if (sunLight != null)
+        {
+            sunLight.transform.rotation = currentSun.lightRotation;
+            sunLight.color = currentSun.sunColor;
+            sunLight.intensity = currentSun.sunIntensity;
+            sunLight.enabled = !currentSun.isNight && currentSun.sunIntensity > 0.001f;
+        }
+
+        RenderSettings.ambientMode = AmbientMode.Flat;
+        RenderSettings.ambientLight = currentSun.ambientColor * (currentSun.ambientIntensity * state.indoorAmbientMultiplier);
+
+        UpdateSkyBackground(currentSun.elevationDeg);
+
+        if (compassRoot != null)
+        {
+            compassRoot.transform.localRotation = Quaternion.Euler(0f, state.northOffsetDegrees, 0f);
+        }
+
+        OnSunUpdated?.Invoke(currentSun);
+    }
+
+    void UpdateSkyBackground(float elevationDeg)
+    {
+        Camera cam = Camera.main;
+        if (cam == null) return;
+
+        Color nightBg = new Color(0.08f, 0.10f, 0.15f);
+        Color goldenBg = new Color(0.76f, 0.67f, 0.59f);
+        Color dayBg = new Color(0.77f, 0.84f, 0.91f);
+
+        Color target;
+        if (elevationDeg <= -2f)
+        {
+            target = nightBg;
+        }
+        else if (elevationDeg < 6f)
+        {
+            float t = Mathf.InverseLerp(-2f, 6f, elevationDeg);
+            target = Color.Lerp(nightBg, goldenBg, t);
+        }
+        else if (elevationDeg < 25f)
+        {
+            float t = Mathf.InverseLerp(6f, 25f, elevationDeg);
+            target = Color.Lerp(goldenBg, dayBg, t);
+        }
+        else
+        {
+            target = dayBg;
+        }
+
+        cam.backgroundColor = target;
+    }
+
+    void BuildNorthCompass()
+    {
+        if (compassRoot != null) return;
+
+        compassRoot = new GameObject("NorthCompassMarker");
+        compassRoot.transform.SetParent(transform, false);
+        compassRoot.transform.localPosition = new Vector3(0f, 0.01f, 0f);
+        compassRoot.transform.localRotation = Quaternion.Euler(0f, state.northOffsetDegrees, 0f);
+
+        Shader shader = Shader.Find("Universal Render Pipeline/Unlit");
+        if (shader == null) shader = Shader.Find("Unlit/Color");
+        if (shader == null) shader = Shader.Find("Universal Render Pipeline/Lit");
+        if (shader == null) shader = Shader.Find("Standard");
+
+        Material northMat = new Material(shader);
+        northMat.color = new Color(0.86f, 0.25f, 0.22f, 1f);
+        ownedMaterials.Add(northMat);
+
+        Material cardinalMat = new Material(shader);
+        cardinalMat.color = new Color(0.55f, 0.58f, 0.64f, 1f);
+        ownedMaterials.Add(cardinalMat);
+
+        // Place compass ring just outside the default 8x6m footprint (radius 5.5m)
+        float radius = 5.5f;
+
+        // North pointer (+Z) — elongated red arrow shaft + chevron tips
+        CreateCompassBar("NorthShaft", new Vector3(0f, 0f, radius + 0.35f), new Vector3(0.08f, 0.01f, 0.70f), 0f, northMat);
+        CreateCompassBar("NorthTipL", new Vector3(-0.14f, 0f, radius + 0.58f), new Vector3(0.08f, 0.01f, 0.34f), 38f, northMat);
+        CreateCompassBar("NorthTipR", new Vector3(0.14f, 0f, radius + 0.58f), new Vector3(0.08f, 0.01f, 0.34f), -38f, northMat);
+
+        // Subtle East (+X), South (-Z), West (-X) tick marks
+        CreateCompassBar("EastTick", new Vector3(radius + 0.20f, 0f, 0f), new Vector3(0.40f, 0.01f, 0.05f), 0f, cardinalMat);
+        CreateCompassBar("SouthTick", new Vector3(0f, 0f, -(radius + 0.20f)), new Vector3(0.05f, 0.01f, 0.40f), 0f, cardinalMat);
+        CreateCompassBar("WestTick", new Vector3(-(radius + 0.20f), 0f, 0f), new Vector3(0.40f, 0.01f, 0.05f), 0f, cardinalMat);
+    }
+
+    void CreateCompassBar(string partName, Vector3 localPos, Vector3 scale, float yawDeg, Material mat)
+    {
+        var g = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        g.name = partName;
+        g.transform.SetParent(compassRoot.transform, false);
+        g.transform.localPosition = localPos;
+        g.transform.localRotation = Quaternion.Euler(0f, yawDeg, 0f);
+        g.transform.localScale = scale;
+
+        var col = g.GetComponent<Collider>();
+        if (col != null) Destroy(col);
+
+        var r = g.GetComponent<Renderer>();
+        if (r != null)
+        {
+            r.sharedMaterial = mat;
+            r.shadowCastingMode = ShadowCastingMode.Off;
+            r.receiveShadows = false;
+        }
+    }
+
+    void OnDestroy()
+    {
+        if (compassRoot != null) Destroy(compassRoot);
+        for (int i = 0; i < ownedMaterials.Count; i++)
+        {
+            if (ownedMaterials[i] != null) Destroy(ownedMaterials[i]);
+        }
+        ownedMaterials.Clear();
+    }
+}
+
+```
+
+---
+
+## 5. Assets/Scripts/EditorUIManager.cs
 ```csharp
 using System;
 using System.Collections.Generic;
@@ -2312,6 +3051,11 @@ public class EditorUIManager : MonoBehaviour
     static readonly Color TextMuted = new Color(0.70f, 0.76f, 0.84f, 1f);
 
     Font uiFont;
+
+    // Minimal temporary Phase 1 Sunlight Dev HUD (no uGUI redesign)
+    public bool showSunDevHud = true;
+    bool sunHudCollapsed;
+    bool sunSliderDragging;
 
     void Awake()
     {
@@ -3400,6 +4144,8 @@ public class EditorUIManager : MonoBehaviour
 
     void Update()
     {
+        HandleSunlightDevHotkeys();
+
         if (canvasObj == null) return;
 
         canvasObj.SetActive(app.useUGUI && !app.planEditing);
@@ -3514,13 +4260,128 @@ public class EditorUIManager : MonoBehaviour
             }
         }
     }
+
+    bool IsInputFieldFocused()
+    {
+        if (GUIUtility.keyboardControl != 0) return true;
+        var es = EventSystem.current;
+        if (es != null && es.currentSelectedGameObject != null)
+        {
+            if (es.currentSelectedGameObject.GetComponent<InputField>() != null) return true;
+        }
+        return false;
+    }
+
+    void HandleSunlightDevHotkeys()
+    {
+        if (app == null || app.planEditing || IsInputFieldFocused()) return;
+
+        var sun = app.GetComponent<SunlightController>();
+        bool shift = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+
+        if (Input.GetKeyDown(KeyCode.LeftBracket) && sun != null)
+        {
+            if (shift) sun.SetNorthOffset(sun.NorthOffsetDegrees - 15f);
+            else sun.StepTimeMinutes(-30f);
+            app.CommitProjectState();
+        }
+        else if (Input.GetKeyDown(KeyCode.RightBracket) && sun != null)
+        {
+            if (shift) sun.SetNorthOffset(sun.NorthOffsetDegrees + 15f);
+            else sun.StepTimeMinutes(30f);
+            app.CommitProjectState();
+        }
+        else if (Input.GetKeyDown(KeyCode.T) && sun != null)
+        {
+            sun.ToggleAnimation(!sun.IsAnimating);
+            ShowToast(sun.IsAnimating ? "Sun timelapse: Playing" : "Sun timelapse: Paused");
+        }
+        else if (Input.GetKeyDown(KeyCode.C))
+        {
+            var mode = app.CycleCeilingRenderMode();
+            ShowToast("Ceiling: " + mode);
+        }
+    }
+
+    static string FormatDayOfYear(int dayOfYear)
+    {
+        int clamped = Mathf.Clamp(dayOfYear, 1, 365);
+        var dt = new DateTime(2025, 1, 1).AddDays(clamped - 1);
+        return dt.ToString("MMM dd");
+    }
+
+    static string FormatHours(float hours)
+    {
+        float h = Mathf.Repeat(hours, 24f);
+        int hh = Mathf.FloorToInt(h);
+        int mm = Mathf.FloorToInt((h - hh) * 60f);
+        return string.Format("{0:00}:{1:00}", hh, mm);
+    }
+
+    void OnGUI()
+    {
+        if (!showSunDevHud || app == null || app.planEditing) return;
+        var sun = app.GetComponent<SunlightController>();
+        if (sun == null) return;
+
+        if (sunHudCollapsed)
+        {
+            if (GUI.Button(new Rect(Screen.width - 92f, Screen.height - 72f, 80f, 24f), "+ Sun"))
+            {
+                sunHudCollapsed = false;
+            }
+            return;
+        }
+
+        const float w = 470f;
+        const float h = 92f;
+        Rect area = new Rect(Screen.width - w - 12f, Screen.height - h - 44f, w, h);
+
+        GUILayout.BeginArea(area, GUI.skin.box);
+
+        var cur = sun.CurrentSun;
+        GUILayout.BeginHorizontal();
+        GUILayout.Label(string.Format("{0} | {1} | {2} | Elev: {3:F0}° Az: {4:F0}° | N: {5:F0}° | Ceil: {6}",
+            sun.CityPreset, FormatDayOfYear(sun.DayOfYear), FormatHours(sun.TimeOfDayHours),
+            cur.elevationDeg, cur.azimuthDeg, sun.NorthOffsetDegrees, app.GetCeilingRenderMode()));
+        if (GUILayout.Button("-", GUILayout.Width(22f))) sunHudCollapsed = true;
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("Time", GUILayout.Width(34f));
+        float newTime = GUILayout.HorizontalSlider(sun.TimeOfDayHours, 5.0f, 19.5f);
+        if (Mathf.Abs(newTime - sun.TimeOfDayHours) > 0.005f)
+        {
+            sun.SetTimeOfDay(newTime);
+            sunSliderDragging = true;
+        }
+        if (sunSliderDragging && Event.current.type == EventType.MouseUp)
+        {
+            sunSliderDragging = false;
+            app.CommitProjectState();
+        }
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        if (GUILayout.Button("Summer")) { sun.SetSeasonPreset("Summer"); app.CommitProjectState(); }
+        if (GUILayout.Button("Equinox")) { sun.SetSeasonPreset("Equinox"); app.CommitProjectState(); }
+        if (GUILayout.Button("Winter")) { sun.SetSeasonPreset("Winter"); app.CommitProjectState(); }
+        if (GUILayout.Button("City")) { sun.CycleCityPreset(); app.CommitProjectState(); }
+        if (GUILayout.Button("N-15°")) { sun.SetNorthOffset(sun.NorthOffsetDegrees - 15f); app.CommitProjectState(); }
+        if (GUILayout.Button("N+15°")) { sun.SetNorthOffset(sun.NorthOffsetDegrees + 15f); app.CommitProjectState(); }
+        if (GUILayout.Button(sun.IsAnimating ? "Pause" : "Play")) { sun.ToggleAnimation(!sun.IsAnimating); }
+        if (GUILayout.Button("Ceil")) { app.CycleCeilingRenderMode(); }
+        GUILayout.EndHorizontal();
+
+        GUILayout.EndArea();
+    }
 }
 
 ```
 
 ---
 
-## 4. Assets/Scripts/FloorPlanEditor.cs
+## 6. Assets/Scripts/FloorPlanEditor.cs
 ```csharp
 using System;
 using System.Collections.Generic;
@@ -5237,7 +6098,7 @@ public class FloorPlanEditor : MonoBehaviour
 
 ---
 
-## 5. Assets/Editor/SetupPrototypeScene.cs
+## 7. Assets/Editor/SetupPrototypeScene.cs
 ```csharp
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -5262,11 +6123,16 @@ public static class SetupPrototypeScene
         cameraObj.transform.position = new Vector3(0, 5, -10);
         cameraObj.transform.LookAt(Vector3.zero);
 
-        // Add Directional Light (intensity 0.2 as recommended in instructions)
+        // Add Directional Light configured for crisp interior shadows
         GameObject lightObj = new GameObject("Directional Light");
         Light light = lightObj.AddComponent<Light>();
         light.type = LightType.Directional;
-        light.intensity = 0.2f;
+        light.intensity = 2.0f;
+        light.shadows = LightShadows.Soft;
+        light.shadowStrength = 1.0f;
+        light.shadowBias = 0.02f;
+        light.shadowNormalBias = 0.08f;
+        light.shadowNearPlane = 0.1f;
         lightObj.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
 
         // Add InteriorApp GameObject
@@ -5296,6 +6162,397 @@ public static class SetupPrototypeScene
         EditorBuildSettings.scenes = scenes;
         AssetDatabase.SaveAssets();
     }
+}
+
+```
+
+---
+
+## 8. Assets/Editor/Phase1VerifyTools.cs
+```csharp
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+public static class Phase1VerifyTools
+{
+    public const string DefaultCity = "Pune";
+    public const int SummerSolsticeDay = 172; // Jun 21
+    public const int WinterSolsticeDay = 355; // Dec 21
+
+    [MenuItem("Tools/Phase 1/Verify Sunlight Snapshots")]
+    public static void VerifySunlightSnapshots()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("=== Phase 1 Verification ===");
+        sb.AppendLine(RunAstronomicalSanityChecks());
+
+        if (!Application.isPlaying)
+        {
+            sb.AppendLine("Enter Play Mode to run live Ceiling, Raycast, Floor Plan, Save/Load, and Snapshot checks.");
+            Debug.Log(sb.ToString());
+            return;
+        }
+
+        sb.AppendLine(RunCeilingAndRaycastChecks());
+        sb.AppendLine(RunSaveLoadAndUndoChecks());
+        sb.AppendLine(RunCustomFloorPlanCheck());
+
+        string outDir = Path.GetFullPath(Path.Combine(Application.dataPath, "../Phase1Snapshots"));
+        Directory.CreateDirectory(outDir);
+        string[] states = { "0730_East", "1230_ShadowsOnly", "1230_CeilingOff", "1230_CeilingVisible", "1700_West" };
+        foreach (string state in states)
+        {
+            sb.AppendLine(SetSnapshotState(state));
+            string path = Path.Combine(outDir, state + ".png");
+            ScreenCapture.CaptureScreenshot(path);
+        }
+        sb.AppendLine("Queued snapshots in: " + outDir);
+        Debug.Log(sb.ToString());
+    }
+
+    public static string RunAstronomicalSanityChecks()
+    {
+        var pune = SolarMath.GetCityPresetOrDefault(DefaultCity);
+        var errors = new List<string>();
+
+        var morning = SolarMath.Calculate(pune.latitude, pune.longitude, pune.timezoneOffsetHours, SummerSolsticeDay, 7.5f, 0f);
+        var middaySummer = SolarMath.Calculate(pune.latitude, pune.longitude, pune.timezoneOffsetHours, SummerSolsticeDay, 12.5f, 0f);
+        var evening = SolarMath.Calculate(pune.latitude, pune.longitude, pune.timezoneOffsetHours, SummerSolsticeDay, 17.0f, 0f);
+        var middayWinter = SolarMath.Calculate(pune.latitude, pune.longitude, pune.timezoneOffsetHours, WinterSolsticeDay, 12.5f, 0f);
+        var rotatedNorth = SolarMath.Calculate(pune.latitude, pune.longitude, pune.timezoneOffsetHours, SummerSolsticeDay, 7.5f, 90f);
+
+        if (morning.elevationDeg <= 0f || morning.sunDirection.x <= 0.5f)
+            errors.Add($"07:30 morning sun not in East (+X): el={morning.elevationDeg:F1}, dir={morning.sunDirection}");
+
+        if (evening.elevationDeg <= 0f || evening.sunDirection.x >= -0.5f)
+            errors.Add($"17:00 evening sun not in West (-X): el={evening.elevationDeg:F1}, dir={evening.sunDirection}");
+
+        if (middayWinter.elevationDeg >= middaySummer.elevationDeg - 20f)
+            errors.Add($"Winter midday ({middayWinter.elevationDeg:F1}°) not noticeably lower than Summer ({middaySummer.elevationDeg:F1}°)");
+
+        if (middayWinter.sunDirection.z >= -0.3f)
+            errors.Add($"Winter midday sun not in South (-Z): az={middayWinter.azimuthDeg:F1}, dir={middayWinter.sunDirection}");
+
+        float expectedAz = Mathf.Repeat(morning.azimuthDeg + 90f, 360f);
+        if (Mathf.Abs(Mathf.DeltaAngle(rotatedNorth.adjustedAzimuthDeg, expectedAz)) > 0.01f)
+            errors.Add($"North offset +90° mismatch: got {rotatedNorth.adjustedAzimuthDeg:F2}, expected {expectedAz:F2}");
+
+        if (!IsFinite(morning.sunDirection) || !IsFinite(middaySummer.sunDirection) || !IsFinite(middayWinter.sunDirection))
+            errors.Add("Non-finite sunDirection detected.");
+
+        if (errors.Count > 0)
+            return "FAIL [Astro]: " + string.Join("; ", errors);
+
+        return $"PASS [Astro]: Pune N=0° | 07:30 el={morning.elevationDeg:F1}° az={morning.azimuthDeg:F1}° (+X={morning.sunDirection.x:F2}) | " +
+               $"17:00 el={evening.elevationDeg:F1}° az={evening.azimuthDeg:F1}° (-X={evening.sunDirection.x:F2}) | " +
+               $"Jun21 12:30 el={middaySummer.elevationDeg:F1}° vs Dec21 12:30 el={middayWinter.elevationDeg:F1}° (-Z={middayWinter.sunDirection.z:F2})";
+    }
+
+    public static string RunCeilingAndRaycastChecks()
+    {
+        if (!TryGetRuntime(out var app, out var sun, out string err))
+            return "FAIL [Ceiling]: " + err;
+
+        var errors = new List<string>();
+        var ceilings = app.GetCeilingRenderers();
+        if (ceilings == null || ceilings.Count == 0)
+            errors.Add("No ceiling renderers registered in default room.");
+
+        app.SetCeilingRenderMode(InteriorPrototype.CeilingRenderMode.ShadowsOnly);
+        if (ceilings != null)
+        {
+            foreach (var r in ceilings)
+            {
+                if (r == null) { errors.Add("Null ceiling renderer."); continue; }
+                if (!r.enabled || r.shadowCastingMode != ShadowCastingMode.ShadowsOnly)
+                    errors.Add($"Ceiling '{r.name}' expected enabled+ShadowsOnly, got enabled={r.enabled}, mode={r.shadowCastingMode}");
+                var col = r.GetComponent<Collider>();
+                if (col != null && col.enabled)
+                    errors.Add($"Ceiling '{r.name}' has an enabled Collider and would block Orbit raycasts.");
+            }
+        }
+
+        // Raycast from above the ceiling downward to room center — must hit floor/furniture, never ceiling
+        Ray downRay = new Ray(new Vector3(0f, 10f, 0f), Vector3.down);
+        if (!Physics.Raycast(downRay, out RaycastHit hit, 20f))
+        {
+            errors.Add("Downward raycast from y=10 hit nothing (expected floor/furniture).");
+        }
+        else if (hit.collider.name.IndexOf("Ceiling", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            errors.Add($"Raycast blocked by ceiling collider: {hit.collider.name}");
+        }
+
+        // Verify Visible and Off modes toggle cleanly
+        app.SetCeilingRenderMode(InteriorPrototype.CeilingRenderMode.Visible);
+        if (ceilings != null && ceilings.Count > 0 && ceilings[0].shadowCastingMode != ShadowCastingMode.On)
+            errors.Add("Ceiling Visible mode did not set ShadowCastingMode.On.");
+
+        app.SetCeilingRenderMode(InteriorPrototype.CeilingRenderMode.Off);
+        if (ceilings != null && ceilings.Count > 0 && ceilings[0].enabled)
+            errors.Add("Ceiling Off mode did not disable renderer.");
+
+        app.SetCeilingRenderMode(InteriorPrototype.CeilingRenderMode.ShadowsOnly);
+
+        if (sun.SunLight == null || sun.SunLight.shadows != LightShadows.Soft)
+            errors.Add("Directional Light missing or not using Soft shadows.");
+
+        if (errors.Count > 0)
+            return "FAIL [Ceiling/Raycast]: " + string.Join("; ", errors);
+
+        return $"PASS [Ceiling/Raycast]: {ceilings.Count} ceiling slab(s), ShadowsOnly/Visible/Off verified, zero colliders, downward ray hit '{hit.collider.name}' at y={hit.point.y:F2}.";
+    }
+
+    public static string RunSaveLoadAndUndoChecks()
+    {
+        if (!TryGetRuntime(out var app, out var sun, out string err))
+            return "FAIL [SaveLoad]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+
+        try
+        {
+            // 1. Test v4 save/load roundtrip with modified environment
+            sun.SetCityPreset("Delhi");
+            sun.SetDayOfYear(WinterSolsticeDay);
+            sun.SetTimeOfDay(16.25f);
+            sun.SetNorthOffset(45f);
+            app.CommitProjectState();
+
+            string v4Json = app.CaptureProject();
+            var parsedV4 = app.ParseProject(v4Json, false);
+            if (parsedV4.version != 4)
+                errors.Add($"Expected version 4, got {parsedV4.version}");
+            if (parsedV4.environment == null)
+                errors.Add("Parsed v4 environment is null.");
+
+            // Mutate away, commit for Undo test, then restore v4
+            sun.SetCityPreset("Chennai");
+            sun.SetTimeOfDay(8.0f);
+            sun.SetNorthOffset(180f);
+            app.CommitProjectState();
+
+            // Undo should return to Delhi / 16.25 / 45°
+            app.UndoProject();
+            if (sun.CityPreset != "Delhi" || Mathf.Abs(sun.TimeOfDayHours - 16.25f) > 0.01f || Mathf.Abs(sun.NorthOffsetDegrees - 45f) > 0.01f)
+                errors.Add($"Undo failed: got city={sun.CityPreset}, time={sun.TimeOfDayHours:F2}, north={sun.NorthOffsetDegrees:F1}");
+
+            // Redo should return to Chennai / 8.0 / 180°
+            app.RedoProject();
+            if (sun.CityPreset != "Chennai" || Mathf.Abs(sun.TimeOfDayHours - 8.0f) > 0.01f || Mathf.Abs(sun.NorthOffsetDegrees - 180f) > 0.01f)
+                errors.Add($"Redo failed: got city={sun.CityPreset}, time={sun.TimeOfDayHours:F2}, north={sun.NorthOffsetDegrees:F1}");
+
+            // Direct RestoreProject(v4)
+            app.RestoreProject(parsedV4);
+            if (sun.CityPreset != "Delhi" || sun.DayOfYear != WinterSolsticeDay || Mathf.Abs(sun.TimeOfDayHours - 16.25f) > 0.01f || Mathf.Abs(sun.NorthOffsetDegrees - 45f) > 0.01f)
+                errors.Add($"RestoreProject(v4) mismatch: city={sun.CityPreset}, doy={sun.DayOfYear}, time={sun.TimeOfDayHours:F2}, north={sun.NorthOffsetDegrees:F1}");
+
+            // 2. Test v3 backward compatibility (no environment block)
+            string v3Json = "{\"version\":3,\"items\":[],\"surfaces\":[]}";
+            var parsedV3 = app.ParseProject(v3Json, false);
+            if (parsedV3 == null || parsedV3.environment == null)
+                errors.Add("v3 JSON failed to parse or initialize default SiteEnvironmentData.");
+            else if (parsedV3.environment.cityPreset != "Pune" || parsedV3.environment.dayOfYear != 172)
+                errors.Add($"v3 default environment unexpected: city={parsedV3.environment.cityPreset}, doy={parsedV3.environment.dayOfYear}");
+
+            // 3. Test out-of-range clamping
+            string badRangeJson = "{\"version\":4,\"items\":[],\"surfaces\":[],\"environment\":{\"latitude\":999,\"longitude\":999,\"timezoneOffsetHours\":99,\"dayOfYear\":-5,\"timeOfDayHours\":40,\"northOffsetDegrees\":-30,\"totalFloors\":999}}";
+            var clamped = app.ParseProject(badRangeJson, false);
+            if (clamped.environment.latitude > 89f || clamped.environment.dayOfYear < 1 || clamped.environment.timeOfDayHours > 24f || clamped.environment.totalFloors > 60)
+                errors.Add($"Range clamping failed: lat={clamped.environment.latitude}, doy={clamped.environment.dayOfYear}, time={clamped.environment.timeOfDayHours}, floors={clamped.environment.totalFloors}");
+        }
+        finally
+        {
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [SaveLoad/Undo]: " + string.Join("; ", errors);
+
+        return "PASS [SaveLoad/Undo]: v4 roundtrip, Undo/Redo, v3 backward-compat, and range clamping verified.";
+    }
+
+    public static string RunCustomFloorPlanCheck()
+    {
+        if (!TryGetRuntime(out var app, out var sun, out string err))
+            return "FAIL [CustomPlan]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+
+        try
+        {
+            var plan = BuildSampleInteriorAndBalconyPlan();
+            app.GeneratePlan(plan);
+
+            var ceilings = app.GetCeilingRenderers();
+            if (ceilings == null || ceilings.Count != 1)
+                errors.Add($"Expected exactly 1 ceiling slab (for Interior only, not Balcony), got {ceilings?.Count ?? 0}.");
+            else
+            {
+                var r = ceilings[0];
+                // Interior rect is x in [-3, 3], z in [-2.5, 2.5]; Balcony is z in [2.5, 4.3].
+                // Ceiling center should be near (0, ~2.9, 0) and must NOT cover balcony center z=3.4.
+                if (r.bounds.max.z > 2.8f)
+                    errors.Add($"Ceiling slab extends over balcony! bounds.max.z={r.bounds.max.z:F2}");
+                var cCol = r.GetComponent<Collider>();
+                if (cCol != null && cCol.enabled)
+                    errors.Add("Custom plan ceiling has an enabled Collider.");
+                if (app.GetCeilingRenderMode() == InteriorPrototype.CeilingRenderMode.ShadowsOnly &&
+                    (!r.enabled || r.shadowCastingMode != ShadowCastingMode.ShadowsOnly))
+                    errors.Add("Custom plan ceiling did not inherit ShadowsOnly mode.");
+            }
+        }
+        finally
+        {
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [CustomPlan]: " + string.Join("; ", errors);
+
+        return "PASS [CustomPlan]: Interior got 1 non-colliding ShadowsOnly ceiling slab; Balcony remained open to sky.";
+    }
+
+    public static FloorPlanEditor.Plan BuildSampleInteriorAndBalconyPlan()
+    {
+        var plan = new FloorPlanEditor.Plan { version = 2, width = 6f, depth = 5f, height = 2.8f, thickness = 0.15f };
+        var southWall = new FloorPlanEditor.Wall
+        {
+            a = new Vector2(-3f, -2.5f),
+            b = new Vector2(3f, -2.5f),
+            openings = new List<FloorPlanEditor.Opening>
+            {
+                new FloorPlanEditor.Opening { center = 3.0f, width = 2.0f, height = 1.4f, sill = 0.9f }
+            }
+        };
+        var eastWall = new FloorPlanEditor.Wall
+        {
+            a = new Vector2(3f, -2.5f),
+            b = new Vector2(3f, 2.5f),
+            openings = new List<FloorPlanEditor.Opening>
+            {
+                new FloorPlanEditor.Opening { center = 2.5f, width = 1.8f, height = 1.4f, sill = 0.9f }
+            }
+        };
+        var northWall = new FloorPlanEditor.Wall
+        {
+            a = new Vector2(3f, 2.5f),
+            b = new Vector2(-3f, 2.5f),
+            openings = new List<FloorPlanEditor.Opening>
+            {
+                new FloorPlanEditor.Opening { center = 3.0f, width = 1.6f, height = 2.1f, sill = 0f }
+            }
+        };
+        var westWall = new FloorPlanEditor.Wall
+        {
+            a = new Vector2(-3f, 2.5f),
+            b = new Vector2(-3f, -2.5f)
+        };
+        plan.walls.AddRange(new[] { southWall, eastWall, northWall, westWall });
+
+        plan.floorAreas.Add(new FloorPlanEditor.FloorArea
+        {
+            type = "Interior",
+            rect = new Rect(-3f, -2.5f, 6f, 5f),
+            elevation = 0f,
+            slabThickness = 0.2f
+        });
+        plan.floorAreas.Add(new FloorPlanEditor.FloorArea
+        {
+            type = "Balcony",
+            rect = new Rect(-2f, 2.5f, 4f, 1.8f),
+            elevation = 0f,
+            slabThickness = 0.2f,
+            finishColor = new Color(0.68f, 0.65f, 0.60f)
+        });
+        return plan;
+    }
+
+    public static string SetSnapshotState(string stateName)
+    {
+        if (!TryGetRuntime(out var app, out var sun, out string err))
+            return "FAIL [Snapshot]: " + err;
+
+        sun.ToggleAnimation(false);
+        sun.SetCityPreset(DefaultCity);
+        sun.SetNorthOffset(0f);
+
+        switch (stateName)
+        {
+            case "0730_East":
+                sun.SetDayOfYear(SummerSolsticeDay);
+                sun.SetTimeOfDay(7.5f);
+                app.SetCeilingRenderMode(InteriorPrototype.CeilingRenderMode.ShadowsOnly);
+                break;
+            case "1230_ShadowsOnly":
+                sun.SetDayOfYear(SummerSolsticeDay);
+                sun.SetTimeOfDay(12.5f);
+                app.SetCeilingRenderMode(InteriorPrototype.CeilingRenderMode.ShadowsOnly);
+                break;
+            case "1230_CeilingOff":
+                sun.SetDayOfYear(SummerSolsticeDay);
+                sun.SetTimeOfDay(12.5f);
+                app.SetCeilingRenderMode(InteriorPrototype.CeilingRenderMode.Off);
+                break;
+            case "1230_CeilingVisible":
+                sun.SetDayOfYear(SummerSolsticeDay);
+                sun.SetTimeOfDay(12.5f);
+                app.SetCeilingRenderMode(InteriorPrototype.CeilingRenderMode.Visible);
+                break;
+            case "1700_West":
+                sun.SetDayOfYear(SummerSolsticeDay);
+                sun.SetTimeOfDay(17.0f);
+                app.SetCeilingRenderMode(InteriorPrototype.CeilingRenderMode.ShadowsOnly);
+                break;
+            case "Dec21_1230_Winter":
+                sun.SetDayOfYear(WinterSolsticeDay);
+                sun.SetTimeOfDay(12.5f);
+                app.SetCeilingRenderMode(InteriorPrototype.CeilingRenderMode.ShadowsOnly);
+                break;
+            case "CustomPlan_0930":
+                app.GeneratePlan(BuildSampleInteriorAndBalconyPlan());
+                sun.SetDayOfYear(WinterSolsticeDay);
+                sun.SetTimeOfDay(9.5f);
+                app.SetCeilingRenderMode(InteriorPrototype.CeilingRenderMode.ShadowsOnly);
+                break;
+            default:
+                return "FAIL [Snapshot]: Unknown state " + stateName;
+        }
+
+        var s = sun.CurrentSun;
+        return $"STATE [{stateName}]: {sun.CityPreset} doy={sun.DayOfYear} t={sun.TimeOfDayHours:F2}h el={s.elevationDeg:F1}° az={s.azimuthDeg:F1}° ceiling={app.GetCeilingRenderMode()}";
+    }
+
+    public static string RunAllPlayModeChecks()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine(RunAstronomicalSanityChecks());
+        sb.AppendLine(RunCeilingAndRaycastChecks());
+        sb.AppendLine(RunSaveLoadAndUndoChecks());
+        sb.AppendLine(RunCustomFloorPlanCheck());
+        return sb.ToString();
+    }
+
+    static bool TryGetRuntime(out InteriorPrototype app, out SunlightController sun, out string error)
+    {
+        app = UnityEngine.Object.FindAnyObjectByType<InteriorPrototype>();
+        sun = UnityEngine.Object.FindAnyObjectByType<SunlightController>();
+        if (app == null) { error = "InteriorPrototype not found in scene."; return false; }
+        if (sun == null) { error = "SunlightController not found in scene."; return false; }
+        error = null;
+        return true;
+    }
+
+    static bool IsFinite(Vector3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
 }
 
 ```

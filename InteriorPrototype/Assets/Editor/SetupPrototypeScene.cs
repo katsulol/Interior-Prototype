@@ -21,11 +21,16 @@ public static class SetupPrototypeScene
         cameraObj.transform.position = new Vector3(0, 5, -10);
         cameraObj.transform.LookAt(Vector3.zero);
 
-        // Add Directional Light (intensity 0.2 as recommended in instructions)
+        // Add Directional Light configured for crisp interior shadows
         GameObject lightObj = new GameObject("Directional Light");
         Light light = lightObj.AddComponent<Light>();
         light.type = LightType.Directional;
-        light.intensity = 0.2f;
+        light.intensity = 2.0f;
+        light.shadows = LightShadows.Soft;
+        light.shadowStrength = 1.0f;
+        light.shadowBias = 0.02f;
+        light.shadowNormalBias = 0.08f;
+        light.shadowNearPlane = 0.1f;
         lightObj.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
 
         // Add InteriorApp GameObject

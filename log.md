@@ -693,3 +693,30 @@ User requested:
 
 
 
+
+---
+
+## [Phase 1] Architectural Prep, Ceiling Shadow-Blocker & Real Sunlight Engine
+
+**Date:** 2026-11-29  
+**Branch:** `phase-1/sunlight-and-ceiling`  
+**Status:** Completed & Verified in Unity 6000.5.6f1 Play Mode (0 Errors, 0 Warnings)
+
+### Files Added / Modified
+- **Created:**
+  - `InteriorPrototype/Assets/Scripts/SolarMath.cs` — Pure static NOAA Spencer astronomical solar-position engine, photometric appearance curve, and 6 Indian city presets (`Pune`, `Mumbai`, `Delhi`, `Bengaluru`, `Hyderabad`, `Chennai`).
+  - `InteriorPrototype/Assets/Scripts/SunlightController.cs` — Headless `MonoBehaviour` driving Directional Light shadows/color/intensity, ambient/sky-responsive camera background, timelapse animation, `OnSunUpdated` event, and non-colliding `NorthCompassMarker` 3D ground gizmo.
+  - `InteriorPrototype/Assets/Editor/Phase1VerifyTools.cs` — `[MenuItem("Tools/Phase 1/Verify Sunlight Snapshots")]` and Play Mode verification & snapshot helpers.
+- **Modified:**
+  - `InteriorPrototype/Assets/Scripts/InteriorPrototype.Project.cs` — Upgraded `ProjectData` v3 → v4 with `SiteEnvironmentData` (Phases 1–4 reserved fields), `v4` save/autosave paths with `v3` load fallback, finite/clamped validation in `ParseProject`, and `CaptureProject`/`RestoreProject` hooks.
+  - `InteriorPrototype/Assets/Scripts/InteriorPrototype.cs` — Added `SurfaceCategory.Ceiling`, `CeilingRenderMode { ShadowsOnly, Visible, Off }`, non-colliding ceiling slabs in `BuildRoom()` and `GeneratePlanInternal()` (`fa.type == "Interior"` only), `ShadowCastingMode.TwoSided` on wall cores, `cam.farClipPlane = 500`, and auto-attach `SunlightController`.
+  - `InteriorPrototype/Assets/Scripts/EditorUIManager.cs` — Minimal temporary dev controls (`[`/`]`, `Shift+[`/`]`, `T`, `C` shortcuts guarded by `!planEditing` and input focus + collapsible bottom-right `OnGUI` strip behind `showSunDevHud`).
+  - `InteriorPrototype/Assets/Editor/SetupPrototypeScene.cs` — Configured Directional Light soft shadows, bias, normalBias, nearPlane, and intensity.
+  - `InteriorPrototype/Assets/Settings/PC_RPAsset.asset` — Set URP shadow distance to `80m` (Main Light shadows enabled, 2048 res, 4 cascades, soft shadows).
+
+### Verification Summary (Live Unity 6000.5.6f1 Play Mode)
+- Zero console errors and zero console warnings on compile and Play Mode.
+- Ceiling `ShadowsOnly` blocks 12:30 PM overhead glare while remaining invisible from Orbit view; `Off` immediately floods the floor; raycasts pass through ceiling to floor/furniture.
+- Astronomical sanity verified for Pune (`North = 0°`): 07:30 East (`+X`), 17:00 West (`-X`), Dec 21 midday South (`-Z`, 36.8° lower than Jun 21).
+- Custom floor plan with interior + balcony + windows: ceiling slab generated over interior only; balcony remains open to sky.
+- Save/Load v4 roundtrip, v3 backward compatibility, and Undo/Redo verified.
