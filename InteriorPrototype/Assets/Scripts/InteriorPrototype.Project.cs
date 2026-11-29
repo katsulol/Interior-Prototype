@@ -6,13 +6,39 @@ using UnityEngine;
 // Partial extension: do NOT attach this file as another component.
 public partial class InteriorPrototype
 {
+    [Serializable]
+    public class SiteEnvironmentData
+    {
+        // Phase 1: Real Sunlight
+        public float latitude = 18.5204f;       // Default: Pune, India
+        public float longitude = 73.8567f;
+        public float timezoneOffsetHours = 5.5f; // IST (UTC+5:30)
+        public int dayOfYear = 172;             // June 21 (Summer Solstice)
+        public float timeOfDayHours = 9.5f;     // 09:30 AM
+        public float northOffsetDegrees = 0f;   // 0° means +Z in Unity = True North
+        public string cityPreset = "Pune";
+
+        // Reserved for Phase 2 (Indoor Lighting)
+        public float indoorAmbientMultiplier = 1f;
+
+        // Reserved for Phase 3 (Tower Stacker)
+        public int totalFloors = 1;
+        public int activeFloorIndex = 0;        // 0-based (0 = Ground / 1st floor)
+        public float floorToFloorHeight = 3.0f;
+
+        // Reserved for Phase 4 (250m Map Surroundings)
+        public bool surroundingsEnabled = false;
+        public float surroundingsRadiusMeters = 250f;
+    }
+
     [Serializable] public class SurfaceState { public string id; public Color color; }
     [Serializable] public class ProjectData
     {
-        public int version = 3;
+        public int version = 4;
         public FloorPlanEditor.Plan layout;
         public List<ItemData> items = new List<ItemData>();
         public List<SurfaceState> surfaces = new List<SurfaceState>();
+        public SiteEnvironmentData environment = new SiteEnvironmentData();
     }
     FloorPlanEditor.Plan activeLayout;
     readonly List<string> undoStates = new List<string>();
@@ -22,8 +48,9 @@ public partial class InteriorPrototype
     public bool isDirty;
     float lastAutosaveTime;
     const int HistoryLimit = 50;
-    string FullProjectPath => Path.Combine(Application.persistentDataPath, "interior-project-v3.json");
-    string AutosavePath => Path.Combine(Application.persistentDataPath, "interior-project-v3.autosave.json");
+    string FullProjectPath => Path.Combine(Application.persistentDataPath, "interior-project-v4.json");
+    string LegacyV3ProjectPath => Path.Combine(Application.persistentDataPath, "interior-project-v3.json");
+    string AutosavePath => Path.Combine(Application.persistentDataPath, "interior-project-v4.autosave.json");
 
     public static void EnsureLayoutIds(FloorPlanEditor.Plan plan)
     {
@@ -67,9 +94,14 @@ public partial class InteriorPrototype
 
     bool HasCustomLayout(FloorPlanEditor.Plan p) => p != null && ((p.walls != null && p.walls.Count > 0) || (p.balconies != null && p.balconies.Count > 0) || (p.floorAreas != null && p.floorAreas.Count > 1));
 
-    string CaptureProject()
+    public string CaptureProject()
     {
-        var state = new ProjectData { layout = HasCustomLayout(activeLayout) ? activeLayout : null };
+        var sun = GetComponent<SunlightController>();
+        var state = new ProjectData
+        {
+            layout = HasCustomLayout(activeLayout) ? activeLayout : null,
+            environment = sun != null ? sun.ExportState() : new SiteEnvironmentData()
+        };
         var ids = new HashSet<string>();
         foreach (var it in items)
         {
@@ -139,10 +171,35 @@ public partial class InteriorPrototype
     static bool Finite(Vector3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
     static bool Finite(Color c) => float.IsFinite(c.r) && float.IsFinite(c.g) && float.IsFinite(c.b) && float.IsFinite(c.a);
 
-    ProjectData ParseProject(string json, bool validateLayout = true)
+    static float SanitizeFinite(float value, float fallback, float min, float max)
+    {
+        if (!float.IsFinite(value)) return fallback;
+        return Mathf.Clamp(value, min, max);
+    }
+
+    static void SanitizeEnvironment(SiteEnvironmentData env)
+    {
+        var def = new SiteEnvironmentData();
+        env.latitude = SanitizeFinite(env.latitude, def.latitude, -89f, 89f);
+        env.longitude = SanitizeFinite(env.longitude, def.longitude, -180f, 180f);
+        env.timezoneOffsetHours = SanitizeFinite(env.timezoneOffsetHours, def.timezoneOffsetHours, -12f, 14f);
+        env.dayOfYear = Mathf.Clamp(env.dayOfYear, 1, 365);
+        env.timeOfDayHours = SanitizeFinite(env.timeOfDayHours, def.timeOfDayHours, 0f, 24f);
+        env.northOffsetDegrees = float.IsFinite(env.northOffsetDegrees) ? Mathf.Repeat(env.northOffsetDegrees, 360f) : def.northOffsetDegrees;
+        if (string.IsNullOrEmpty(env.cityPreset)) env.cityPreset = def.cityPreset;
+        env.indoorAmbientMultiplier = SanitizeFinite(env.indoorAmbientMultiplier, def.indoorAmbientMultiplier, 0f, 4f);
+        env.totalFloors = Mathf.Clamp(env.totalFloors, 1, 60);
+        env.activeFloorIndex = Mathf.Clamp(env.activeFloorIndex, 0, env.totalFloors - 1);
+        env.floorToFloorHeight = SanitizeFinite(env.floorToFloorHeight, def.floorToFloorHeight, 2f, 6f);
+        env.surroundingsRadiusMeters = SanitizeFinite(env.surroundingsRadiusMeters, def.surroundingsRadiusMeters, 10f, 2000f);
+    }
+
+    public ProjectData ParseProject(string json, bool validateLayout = true)
     {
         var state = JsonUtility.FromJson<ProjectData>(json);
-        if (state == null || state.version != 3 || state.items == null || state.surfaces == null) throw new Exception("Unsupported or incomplete project file.");
+        if (state == null || (state.version != 3 && state.version != 4) || state.items == null || state.surfaces == null) throw new Exception("Unsupported or incomplete project file.");
+        if (state.environment == null) state.environment = new SiteEnvironmentData();
+        SanitizeEnvironment(state.environment);
         if (state.layout != null)
         {
             if (state.layout.floorAreas == null) state.layout.floorAreas = new List<FloorPlanEditor.FloorArea>();
@@ -336,12 +393,12 @@ public partial class InteriorPrototype
         foreach (var it in items) { it.root.SetActive(false); Destroy(it.root); }
         items.Clear(); selected = null;
         foreach (var g in building) if (g != null) { g.SetActive(false); Destroy(g); }
-        building.Clear(); walls.Clear(); wallFaces.Clear();
+        building.Clear(); walls.Clear(); wallFaces.Clear(); ceilingRenderers.Clear();
         foreach (var mat in ownedMaterials) if (mat != null) Destroy(mat);
         ownedMaterials.Clear();
     }
 
-    void RestoreProject(ProjectData state)
+    public void RestoreProject(ProjectData state)
     {
         // Preserve camera position and angles so undo never jerks the viewport
         Vector3 savedTargetFocus = targetFocus;
@@ -384,6 +441,13 @@ public partial class InteriorPrototype
 
         // Respawn furniture
         foreach (var d in state.items) Spawn(Copy(d));
+
+        // Restore site environment / sunlight without snapping camera
+        var sun = GetComponent<SunlightController>();
+        if (sun != null && state.environment != null)
+        {
+            sun.ImportState(state.environment);
+        }
 
         wallsVisible = true;
         paintMode = false;
@@ -485,8 +549,9 @@ public partial class InteriorPrototype
         if (moving != null) { message = "Finish or cancel placement before loading."; return; }
         try
         {
-            if (!File.Exists(FullProjectPath)) { message = "No Phase 3 project saved yet."; return; }
-            var state = ParseProject(File.ReadAllText(FullProjectPath), validateLayout: true);
+            string loadPath = File.Exists(FullProjectPath) ? FullProjectPath : LegacyV3ProjectPath;
+            if (!File.Exists(loadPath)) { message = "No saved project found yet."; return; }
+            var state = ParseProject(File.ReadAllText(loadPath), validateLayout: true);
             RestoreProject(state); undoStates.Clear(); redoStates.Clear();
             message = "Full project restored. Undo history starts here.";
             isDirty = false;
