@@ -746,3 +746,33 @@ User requested:
 - Clean mode switching verified: editor chrome hides, walls force visible, ceiling switches to `Visible` (`FOV 65°`), Orbit camera never fights; `ExitWalkthrough()` restores exact prior Orbit/TopDown mode, walls, and `ShadowsOnly` ceiling (`FOV 60°`).
 - Live sunlight + indoor lighting verified across `09:30 AM` (Lights OFF, non-emissive fixtures), `17:30 PM` golden hour + `Warm2700K` emissive lamps, and `21:00 PM` night `Warm2700K` vs `Neutral4000K` vs `Daylight6000K` + dusk ambient safeguard.
 - Tropical palette, HSV shade adjuster, shaded wall painting + Undo/Redo, v4 JSON Save/Load roundtrip, and Phase 1 v4 backward compatibility verified.
+
+---
+
+## [Phase 3] 1–40 Floor Tower Stacker, Society Massing & Sunlight Obstruction Audit
+
+**Date:** 2026-11-29  
+**Branch:** `phase-3/tower-stacker-and-society`  
+**Status:** Completed & Verified in Unity 6000.5.6f1 Play Mode (0 Errors, 0 Warnings)
+
+### Files Added / Modified
+- **Created:**
+  - `InteriorPrototype/Assets/Scripts/TowerStacker.cs` — Headless 1–40 floor tower stacker using Relative Vertical Shifting (active unit stays pinned at `Y = 0`; stacked floors placed at `(f - activeFloorIndex) * floorStep`; `GroundElevationY = -activeFloorIndex * floorStep - 0.2f`). Combines exterior slab, wall shells, balcony slabs/railings, and window glass into GPU-instanced opaque + glass template meshes (`zero` furniture, `zero` `SurfaceClassifier`), adds roof parapet, ground lobby plinth, active-floor highlight ring, single Layer 2 `UpperFloorOverhang` collider, and mode-aware `ShadowCastingMode` (`ShadowsOnly` upper floors in Orbit/TopDown; `On` in Walkthrough & TowerOverview).
+  - `InteriorPrototype/Assets/Scripts/SocietyLayoutController.cs` — Headless society environment controller managing `societyGroundRoot` (synced to `TowerStacker.GroundElevationY` + Phase 4 `GroundAnchor` hook), 600m × 600m ground plane, plot pad, park pads with low-poly procedural trees, neighboring `Tower`/`Clubhouse` massing blocks with Layer 2 obstruction colliders, and presets (`ClearPlot`, `HighRiseSociety`, `DenseUrban`).
+  - `InteriorPrototype/Assets/Scripts/SunlightAuditUtility.cs` — Pure static daily sunlight obstruction auditor sweeping 06:00–18:30 via `SolarMath` against Layer 2 (`1 << 2`) colliders from active-floor window/balcony sample points, returning `SunlightAuditResult` (`totalDirectSunHours`, `unobstructedPossibleHours`, `primaryBlockerName`, `primaryBlockedRange`, `summaryText`).
+  - `InteriorPrototype/Assets/Editor/Phase3VerifyTools.cs` — `[MenuItem("Tools/Phase 3/Verify 40-Floor Tower & Society")]` and headless Play Mode verification & snapshot helpers.
+- **Modified:**
+  - `InteriorPrototype/Assets/Scripts/InteriorPrototype.cs` — Extended `CameraMode` with `TowerOverview`, added `OnArchitectureRebuilt`, auto-attached `TowerStacker` & `SocietyLayoutController`, implemented `EnterTowerOverview()`/`ExitTowerOverview()`/`ToggleTowerOverview()`/`SetCameraMode()` with full-tower framing and selection/painting disablement, expanded `farClipPlane = 1000f` and zoom/pan bounds (`15..300m` in overview, `2..60m` in orbit), and added `ApplyUrpShadowProfile()` (`shadowDistance = 180f` in Orbit/Walkthrough, `350f` in TowerOverview).
+  - `InteriorPrototype/Assets/Scripts/WalkthroughController.cs` — Tightened fall-guard threshold (`killFloorY`) from `-5f` to `-2.5f` relative to active floor `Y = 0`.
+  - `InteriorPrototype/Assets/Scripts/InteriorPrototype.Project.cs` — Added `SiteEnvironmentData.societyPreset` and `ProjectData.societyBuildings` (v4, backward-compatible with Phase 1/2 v4 & v3), clamped `totalFloors` (`1..40`), `activeFloorIndex` (`0..totalFloors-1`), and `floorToFloorHeight` (`2.6..4.5m`), and wired `CaptureProject()`/`RestoreProject()` to `TowerStacker` & `SocietyLayoutController`.
+  - `InteriorPrototype/Assets/Scripts/EditorUIManager.cs` — Added `O` (`TowerOverview`) and `PageUp`/`PageDown` (`ActiveFloorIndex`) shortcuts, stacked collapsible `Tower & Society` IMGUI dev strip with cached `SunlightAuditUtility` summary, and included its rect in `IsPointerOverSunDevHud()`.
+
+### Verification Summary (Live Unity 6000.5.6f1 Play Mode)
+- Zero console errors and zero console warnings on compile and Play Mode.
+- **Verifier Fix (`TowerStacker.cs`):** Detached and deactivated excess `Floor_*` shells before deferred `Destroy` on same-frame floor-count shrink so no stale ghost shells remain under `TowerStackRoot`.
+- **40-Floor Shell & Smoothness:** 40 floors (39 combined GPU-instanced shells, `shellVerts = 264` default / `552` traced balcony plan, `subMeshes = 2`), zero `SurfaceClassifier` on `TowerStackRoot`/`societyGroundRoot`, `0..39` active-floor scrub in `4ms`, active floor pinned at `Y = 0`, zero furniture duplication.
+- **Upper-Floor `ShadowsOnly` & Raycast:** At Floor 10/40 Orbit, 30 upper floors + `RoofParapet` use `ShadowsOnly`, 9 lower floors use `On`, Highlight Ring OFF, downward raycast hits active `Floor` unobstructed.
+- **Shadow Obstruction Delta (`HighRiseSociety`, Jun 21 09:00 AM, Pune):** Floor 3 (`0.5h` traced / `1.5h` default, blocked by `Tower B (East) 06:30–12:00`) strictly lower than Floor 32 (`7.0h` traced / `11.0h` default).
+- **High-Floor Walkthrough (Floor 25/40, `HighRiseSociety`):** `GroundElevationY = -72.2m`, all 39 stacked floors + `RoofParapet` visible (`On`), fall-guard rescues at `y < -2.5f`, clean exit to Orbit.
+- **TowerOverview Toggle:** Enter sets all floors + ceiling `On`, Highlight Ring `On`, URP `shadowDistance = 350f`; Exit restores Orbit at `Y = 0`, upper floors `ShadowsOnly`, URP `shadowDistance = 180f`.
+- **Save/Load & Backward Compatibility:** v4 40-floor + `HighRiseSociety` roundtrip exact; legacy Phase 1/2 v4 JSON restores cleanly as 1-floor `ClearPlot`.

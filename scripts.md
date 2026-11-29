@@ -1,5 +1,5 @@
 ﻿# Complete Project Scripts Archive
-Last updated: 2026-11-29 18:02:47
+Last updated: 2026-11-29 18:48:01
 
 ## Table of Contents
 1. [Assets/Scripts/InteriorPrototype.cs](#1-assetsscriptsinteriorprototypecs)
@@ -8,11 +8,15 @@ Last updated: 2026-11-29 18:02:47
 4. [Assets/Scripts/SunlightController.cs](#4-assetsscriptssunlightcontrollercs)
 5. [Assets/Scripts/WalkthroughController.cs](#5-assetsscriptswalkthroughcontrollercs)
 6. [Assets/Scripts/LightingAtmosphereController.cs](#6-assetsscriptslightingatmospherecontrollercs)
-7. [Assets/Scripts/EditorUIManager.cs](#7-assetsscriptseditoruimanagercs)
-8. [Assets/Scripts/FloorPlanEditor.cs](#8-assetsscriptsfloorplaneditorcs)
-9. [Assets/Editor/SetupPrototypeScene.cs](#9-assetseditorsetupprototypescenecs)
-10. [Assets/Editor/Phase1VerifyTools.cs](#10-assetseditorphase1verifytoolscs)
-11. [Assets/Editor/Phase2VerifyTools.cs](#11-assetseditorphase2verifytoolscs)
+7. [Assets/Scripts/TowerStacker.cs](#7-assetsscriptstowerstackercs)
+8. [Assets/Scripts/SocietyLayoutController.cs](#8-assetsscriptssocietylayoutcontrollercs)
+9. [Assets/Scripts/SunlightAuditUtility.cs](#9-assetsscriptssunlightauditutilitycs)
+10. [Assets/Scripts/EditorUIManager.cs](#10-assetsscriptseditoruimanagercs)
+11. [Assets/Scripts/FloorPlanEditor.cs](#11-assetsscriptsfloorplaneditorcs)
+12. [Assets/Editor/SetupPrototypeScene.cs](#12-assetseditorsetupprototypescenecs)
+13. [Assets/Editor/Phase1VerifyTools.cs](#13-assetseditorphase1verifytoolscs)
+14. [Assets/Editor/Phase2VerifyTools.cs](#14-assetseditorphase2verifytoolscs)
+15. [Assets/Editor/Phase3VerifyTools.cs](#15-assetseditorphase3verifytoolscs)
 
 ---
 
@@ -23,6 +27,8 @@ using System.Collections.Generic;
 using System.IO;
 using UnityEngine;
 using UnityEngine.EventSystems;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
 
 // Attach to an empty GameObject in a new Unity 3D scene.
 // Uses legacy input: set Active Input Handling to Both or Input Manager (Old).
@@ -49,12 +55,15 @@ public partial class InteriorPrototype : MonoBehaviour
     {
         Orbit,
         TopDown,
-        Walkthrough
+        Walkthrough,
+        TowerOverview
     }
 
     public CameraMode CurrentCameraMode { get; private set; } = CameraMode.Orbit;
     public bool IsWalkthroughActive => CurrentCameraMode == CameraMode.Walkthrough;
+    public bool IsTowerOverviewActive => CurrentCameraMode == CameraMode.TowerOverview;
     public event Action<CameraMode> OnCameraModeChanged;
+    public event Action OnArchitectureRebuilt;
 
     public class SurfaceClassifier : MonoBehaviour
     {
@@ -97,6 +106,8 @@ public partial class InteriorPrototype : MonoBehaviour
     Color[] palette => LightingAtmosphereController.TropicalPaletteColors;
     WalkthroughController walkthroughController;
     LightingAtmosphereController lightingController;
+    TowerStacker towerStacker;
+    SocietyLayoutController societyController;
     bool savedWallsVisible = true;
     CeilingRenderMode savedCeilingMode = CeilingRenderMode.ShadowsOnly;
     bool savedTopDown;
@@ -229,6 +240,7 @@ public partial class InteriorPrototype : MonoBehaviour
         targetFocus = new Vector3(0, 1, 0);
         targetDistance = Mathf.Max(Width, Depth) * 1.5f;
         message = "Layout generated. Ready to decorate.";
+        NotifyArchitectureRebuilt();
     }
 
     void BuildBalconies(FloorPlanEditor.Plan plan)
@@ -394,7 +406,7 @@ public partial class InteriorPrototype : MonoBehaviour
         cam.clearFlags = CameraClearFlags.SolidColor;
         cam.backgroundColor = new Color(.12f, .15f, .18f);
         cam.nearClipPlane = .05f;
-        cam.farClipPlane = 500;
+        cam.farClipPlane = 1000f;
         RenderSettings.ambientLight = new Color(.4f, .4f, .4f);
 
         currentFocus = targetFocus;
@@ -407,7 +419,7 @@ public partial class InteriorPrototype : MonoBehaviour
         foreach (Transform t in transform) if (!existing.Contains(t)) building.Add(t.gameObject);
         for (int i = 0; i < wallFaces.Count; i++) wallFaces[i].gameObject.name = "sample-face-" + i;
 
-        // Attach headless real-sunlight, indoor lighting, and walkthrough controllers before initial history snapshot
+        // Attach headless real-sunlight, indoor lighting, walkthrough, tower, and society controllers before initial history snapshot
         if (GetComponent<SunlightController>() == null)
         {
             gameObject.AddComponent<SunlightController>();
@@ -422,6 +434,21 @@ public partial class InteriorPrototype : MonoBehaviour
         {
             walkthroughController = gameObject.AddComponent<WalkthroughController>();
         }
+        towerStacker = GetComponent<TowerStacker>();
+        if (towerStacker == null)
+        {
+            towerStacker = gameObject.AddComponent<TowerStacker>();
+        }
+        societyController = GetComponent<SocietyLayoutController>();
+        if (societyController == null)
+        {
+            societyController = gameObject.AddComponent<SocietyLayoutController>();
+        }
+
+        OnCameraModeChanged += HandleCameraModeChanged;
+        towerStacker.RebuildFromActivePlan(GetActivePlan(), Width, Depth, Height);
+        towerStacker.ApplyVisibilityForMode(CurrentCameraMode);
+        ApplyUrpShadowProfile(CurrentCameraMode);
 
         InitializeProjectHistory();
 
@@ -496,6 +523,42 @@ public partial class InteriorPrototype : MonoBehaviour
         var ceilRenderer = ceilObj.GetComponent<Renderer>();
         if (ceilRenderer != null) ceilingRenderers.Add(ceilRenderer);
         ApplyCeilingRenderMode();
+        NotifyArchitectureRebuilt();
+    }
+
+    void NotifyArchitectureRebuilt()
+    {
+        if (towerStacker != null)
+        {
+            towerStacker.RebuildFromActivePlan(GetActivePlan(), Width, Depth, Height);
+            towerStacker.ApplyVisibilityForMode(CurrentCameraMode);
+        }
+        OnArchitectureRebuilt?.Invoke();
+    }
+
+    void HandleCameraModeChanged(CameraMode mode)
+    {
+        if (towerStacker != null)
+        {
+            towerStacker.ApplyVisibilityForMode(mode);
+        }
+        ApplyUrpShadowProfile(mode);
+    }
+
+    public void ApplyUrpShadowProfile(CameraMode mode)
+    {
+        var urp = GraphicsSettings.currentRenderPipeline as UniversalRenderPipelineAsset;
+        if (urp == null) return;
+        if (mode == CameraMode.TowerOverview)
+        {
+            urp.shadowDistance = 350f;
+            urp.cascade4Split = new Vector3(0.08f, 0.25f, 0.55f);
+        }
+        else
+        {
+            urp.shadowDistance = 180f;
+            urp.cascade4Split = new Vector3(0.04f, 0.14f, 0.38f);
+        }
     }
 
     static readonly Color SoftWhite = new Color(0.96f, 0.96f, 0.98f, 1f);
@@ -1261,7 +1324,7 @@ public partial class InteriorPrototype : MonoBehaviour
 
     void SyncOrbitTopDownMode()
     {
-        if (IsWalkthroughActive) return;
+        if (IsWalkthroughActive || IsTowerOverviewActive) return;
         CameraMode desired = topDown ? CameraMode.TopDown : CameraMode.Orbit;
         if (CurrentCameraMode != desired)
         {
@@ -1292,20 +1355,24 @@ public partial class InteriorPrototype : MonoBehaviour
         if (Input.GetKeyDown(KeyCode.Escape)) { CancelMove(); paintMode = false; }
 
         bool overUI = (EventSystem.current != null && EventSystem.current.IsPointerOverGameObject()) 
-            || (!useUGUI && Input.mousePosition.x < Panel + 16);
+            || (!useUGUI && Input.mousePosition.x < Panel + 16)
+            || GUIUtility.hotControl != 0;
 
-        // Hold Space to toggle top-down camera view
-        if (Input.GetKeyDown(KeyCode.Space))
+        // Hold Space to toggle top-down camera view (disabled in TowerOverview)
+        if (!IsTowerOverviewActive)
         {
-            topDown = !topDown;
-            spaceHoldTopDown = true;
-            SyncOrbitTopDownMode();
-        }
-        else if (Input.GetKeyUp(KeyCode.Space) && spaceHoldTopDown)
-        {
-            topDown = !topDown;
-            spaceHoldTopDown = false;
-            SyncOrbitTopDownMode();
+            if (Input.GetKeyDown(KeyCode.Space))
+            {
+                topDown = !topDown;
+                spaceHoldTopDown = true;
+                SyncOrbitTopDownMode();
+            }
+            else if (Input.GetKeyUp(KeyCode.Space) && spaceHoldTopDown)
+            {
+                topDown = !topDown;
+                spaceHoldTopDown = false;
+                SyncOrbitTopDownMode();
+            }
         }
 
         // Camera input updates target values (smoothed in LateUpdate)
@@ -1318,7 +1385,7 @@ public partial class InteriorPrototype : MonoBehaviour
             }
             if (Input.GetMouseButton(2))
             {
-                float panScale = Mathf.Clamp(targetDistance * 0.012f, 0.03f, 0.35f);
+                float panScale = Mathf.Clamp(targetDistance * 0.012f, 0.03f, IsTowerOverviewActive ? 1.5f : 0.35f);
                 var right = cam.transform.right;
                 var forward = Vector3.ProjectOnPlane(cam.transform.up, Vector3.up).normalized;
                 targetFocus -= (right * Input.GetAxis("Mouse X") + forward * Input.GetAxis("Mouse Y")) * panScale;
@@ -1326,11 +1393,14 @@ public partial class InteriorPrototype : MonoBehaviour
             float scroll = Input.mouseScrollDelta.y;
             if (Mathf.Abs(scroll) > 0.01f)
             {
-                targetDistance = Mathf.Clamp(targetDistance - scroll * 1.5f, 2f, 40f);
+                float minDist = IsTowerOverviewActive ? 15f : 2f;
+                float maxDist = IsTowerOverviewActive ? 300f : 60f;
+                float zoomStep = IsTowerOverviewActive ? Mathf.Max(3f, targetDistance * 0.12f) : 1.5f;
+                targetDistance = Mathf.Clamp(targetDistance - scroll * zoomStep, minDist, maxDist);
             }
 
             // WASD Panning & Q/E Rotation
-            float panSpeed = Mathf.Clamp(targetDistance * 0.6f, 4f, 20f) * Time.deltaTime;
+            float panSpeed = Mathf.Clamp(targetDistance * 0.6f, 4f, IsTowerOverviewActive ? 60f : 20f) * Time.deltaTime;
             Vector3 camRight = cam.transform.right;
             camRight.y = 0;
             if (camRight.sqrMagnitude > 0.001f) camRight.Normalize();
@@ -1347,6 +1417,13 @@ public partial class InteriorPrototype : MonoBehaviour
             float rotSpeed = 75f * Time.deltaTime;
             if (Input.GetKey(KeyCode.Q)) targetYaw -= rotSpeed;
             if (Input.GetKey(KeyCode.E)) targetYaw += rotSpeed;
+        }
+
+        // Disable furniture selection, placement, and wall painting while in TowerOverview
+        if (IsTowerOverviewActive)
+        {
+            UpdateSelectionBox();
+            return;
         }
 
         // Focus selected item with F key
@@ -1597,10 +1674,25 @@ public partial class InteriorPrototype : MonoBehaviour
         if (lightingController == null) lightingController = GetComponent<LightingAtmosphereController>();
         return lightingController;
     }
+    public TowerStacker GetTowerStacker()
+    {
+        if (towerStacker == null) towerStacker = GetComponent<TowerStacker>();
+        return towerStacker;
+    }
+    public SocietyLayoutController GetSocietyController()
+    {
+        if (societyController == null) societyController = GetComponent<SocietyLayoutController>();
+        return societyController;
+    }
+    public FloorPlanEditor.Plan GetActivePlan() => HasCustomLayout(activeLayout) ? activeLayout : null;
+    public float GetRoomWidth() => Width;
+    public float GetRoomDepth() => Depth;
+    public float GetRoomHeight() => Height;
 
     public void EnterWalkthrough()
     {
         if (planEditing || IsWalkthroughActive || cam == null) return;
+        if (IsTowerOverviewActive) ExitTowerOverview();
 
         CancelMove();
         paintMode = false;
@@ -1655,6 +1747,94 @@ public partial class InteriorPrototype : MonoBehaviour
     {
         if (IsWalkthroughActive) ExitWalkthrough();
         else EnterWalkthrough();
+    }
+
+    public void EnterTowerOverview()
+    {
+        if (planEditing || IsTowerOverviewActive || cam == null) return;
+        if (IsWalkthroughActive) ExitWalkthrough();
+
+        CancelMove();
+        paintMode = false;
+        selected = null;
+        if (selectionBox != null) selectionBox.SetActive(false);
+
+        savedWallsVisible = wallsVisible;
+        savedCeilingMode = ceilingMode;
+        savedTopDown = topDown;
+        spaceHoldTopDown = false;
+
+        SetWallsVisible(true);
+        SetCeilingRenderMode(CeilingRenderMode.Visible);
+        topDown = false;
+
+        cam.orthographic = false;
+        cam.fieldOfView = 60f;
+
+        var ts = GetTowerStacker();
+        int totalFloors = ts != null ? ts.TotalFloors : 1;
+        int activeFloorIndex = ts != null ? ts.ActiveFloorIndex : 0;
+        float floorStep = ts != null ? ts.FloorToFloorHeight : 3.0f;
+
+        targetFocus = new Vector3(0f, (totalFloors * 0.5f - activeFloorIndex) * floorStep, 0f);
+        targetDistance = Mathf.Clamp(totalFloors * 2.8f + 35f, 30f, 220f);
+        targetPitch = 28f;
+
+        CurrentCameraMode = CameraMode.TowerOverview;
+        lastCameraModeSwitchFrame = Time.frameCount;
+        OnCameraModeChanged?.Invoke(CurrentCameraMode);
+    }
+
+    public void ExitTowerOverview()
+    {
+        if (!IsTowerOverviewActive) return;
+
+        targetFocus = new Vector3(0f, 1f, 0f);
+        targetDistance = Mathf.Max(Width, Depth) * 1.5f;
+        targetPitch = 48f;
+
+        SetWallsVisible(savedWallsVisible);
+        SetCeilingRenderMode(savedCeilingMode);
+        topDown = savedTopDown;
+
+        if (cam != null)
+        {
+            cam.orthographic = topDown;
+            cam.fieldOfView = 60f;
+        }
+
+        CurrentCameraMode = savedTopDown ? CameraMode.TopDown : CameraMode.Orbit;
+        lastCameraModeSwitchFrame = Time.frameCount;
+        OnCameraModeChanged?.Invoke(CurrentCameraMode);
+    }
+
+    public void ToggleTowerOverview()
+    {
+        if (IsTowerOverviewActive) ExitTowerOverview();
+        else EnterTowerOverview();
+    }
+
+    public void SetCameraMode(CameraMode mode)
+    {
+        switch (mode)
+        {
+            case CameraMode.TowerOverview:
+                EnterTowerOverview();
+                break;
+            case CameraMode.Walkthrough:
+                EnterWalkthrough();
+                break;
+            case CameraMode.TopDown:
+                if (IsWalkthroughActive) ExitWalkthrough();
+                if (IsTowerOverviewActive) ExitTowerOverview();
+                SetTopDownView(true);
+                break;
+            case CameraMode.Orbit:
+                if (IsWalkthroughActive) ExitWalkthrough();
+                if (IsTowerOverviewActive) ExitTowerOverview();
+                SetTopDownView(false);
+                break;
+        }
     }
     public int GetPositionSnapIndex() => posSnapIndex;
     public void SetPositionSnapIndex(int i) => posSnapIndex = Mathf.Clamp(i, 0, posSnapOptions.Length - 1);
@@ -1931,6 +2111,7 @@ public partial class InteriorPrototype : MonoBehaviour
 
     void OnDestroy()
     {
+        OnCameraModeChanged -= HandleCameraModeChanged;
         foreach (var m in ownedMaterials) if (m != null) Destroy(m);
         if (baseMaterial != null) Destroy(baseMaterial);
     }
@@ -1968,10 +2149,11 @@ public partial class InteriorPrototype
         public float walkthroughEyeHeight = 1.60f;
         public float indoorAmbientMultiplier = 1f;
 
-        // Reserved for Phase 3 (Tower Stacker)
+        // Phase 3: Tower Stacker & Society Massing
         public int totalFloors = 1;
         public int activeFloorIndex = 0;        // 0-based (0 = Ground / 1st floor)
         public float floorToFloorHeight = 3.0f;
+        public string societyPreset = "ClearPlot";
 
         // Reserved for Phase 4 (250m Map Surroundings)
         public bool surroundingsEnabled = false;
@@ -1986,6 +2168,7 @@ public partial class InteriorPrototype
         public List<ItemData> items = new List<ItemData>();
         public List<SurfaceState> surfaces = new List<SurfaceState>();
         public SiteEnvironmentData environment = new SiteEnvironmentData();
+        public List<SocietyLayoutController.SocietyBuildingData> societyBuildings = new List<SocietyLayoutController.SocietyBuildingData>();
     }
     FloorPlanEditor.Plan activeLayout;
     readonly List<string> undoStates = new List<string>();
@@ -2046,6 +2229,8 @@ public partial class InteriorPrototype
         var sun = GetComponent<SunlightController>();
         var lc = GetLightingController();
         var wt = GetWalkthroughController();
+        var ts = GetTowerStacker();
+        var soc = GetSocietyController();
         var env = sun != null ? sun.ExportState() : new SiteEnvironmentData();
         if (lc != null)
         {
@@ -2057,10 +2242,21 @@ public partial class InteriorPrototype
         {
             env.walkthroughEyeHeight = wt.EyeHeight;
         }
+        if (ts != null)
+        {
+            env.totalFloors = ts.TotalFloors;
+            env.activeFloorIndex = ts.ActiveFloorIndex;
+            env.floorToFloorHeight = ts.FloorToFloorHeight;
+        }
+        if (soc != null)
+        {
+            env.societyPreset = soc.ActivePreset;
+        }
         var state = new ProjectData
         {
             layout = HasCustomLayout(activeLayout) ? activeLayout : null,
-            environment = env
+            environment = env,
+            societyBuildings = soc != null ? soc.ExportBuildings() : new List<SocietyLayoutController.SocietyBuildingData>()
         };
         var ids = new HashSet<string>();
         foreach (var it in items)
@@ -2154,9 +2350,12 @@ public partial class InteriorPrototype
             ? def.walkthroughEyeHeight
             : Mathf.Clamp(env.walkthroughEyeHeight, 1.45f, 1.85f);
         env.indoorAmbientMultiplier = SanitizeFinite(env.indoorAmbientMultiplier, def.indoorAmbientMultiplier, 0f, 2f);
-        env.totalFloors = Mathf.Clamp(env.totalFloors, 1, 60);
+        env.totalFloors = Mathf.Clamp(env.totalFloors, 1, 40);
         env.activeFloorIndex = Mathf.Clamp(env.activeFloorIndex, 0, env.totalFloors - 1);
-        env.floorToFloorHeight = SanitizeFinite(env.floorToFloorHeight, def.floorToFloorHeight, 2f, 6f);
+        env.floorToFloorHeight = (!float.IsFinite(env.floorToFloorHeight) || env.floorToFloorHeight <= 0f)
+            ? def.floorToFloorHeight
+            : Mathf.Clamp(env.floorToFloorHeight, 2.6f, 4.5f);
+        if (string.IsNullOrEmpty(env.societyPreset)) env.societyPreset = def.societyPreset;
         env.surroundingsRadiusMeters = SanitizeFinite(env.surroundingsRadiusMeters, def.surroundingsRadiusMeters, 10f, 2000f);
     }
 
@@ -2166,6 +2365,24 @@ public partial class InteriorPrototype
         if (state == null || (state.version != 3 && state.version != 4) || state.items == null || state.surfaces == null) throw new Exception("Unsupported or incomplete project file.");
         if (state.environment == null) state.environment = new SiteEnvironmentData();
         SanitizeEnvironment(state.environment);
+        if (state.societyBuildings == null) state.societyBuildings = new List<SocietyLayoutController.SocietyBuildingData>();
+        for (int i = state.societyBuildings.Count - 1; i >= 0; i--)
+        {
+            var b = state.societyBuildings[i];
+            if (b == null) { state.societyBuildings.RemoveAt(i); continue; }
+            if (string.IsNullOrEmpty(b.id)) b.id = Guid.NewGuid().ToString("N");
+            if (string.IsNullOrEmpty(b.label)) b.label = "Tower";
+            if (string.IsNullOrEmpty(b.kind)) b.kind = "Tower";
+            b.offsetXZ = new Vector2(
+                SanitizeFinite(b.offsetXZ.x, 0f, -500f, 500f),
+                SanitizeFinite(b.offsetXZ.y, 0f, -500f, 500f));
+            b.width = SanitizeFinite(b.width, 20f, 2f, 200f);
+            b.depth = SanitizeFinite(b.depth, 16f, 2f, 200f);
+            b.floors = Mathf.Clamp(b.floors, 1, 60);
+            b.floorHeight = SanitizeFinite(b.floorHeight, 3.0f, 2.4f, 6.0f);
+            b.rotationY = float.IsFinite(b.rotationY) ? Mathf.Repeat(b.rotationY, 360f) : 0f;
+            if (!Finite(b.color)) b.color = new Color(0.86f, 0.83f, 0.78f);
+        }
         if (state.layout != null)
         {
             if (state.layout.floorAreas == null) state.layout.floorAreas = new List<FloorPlanEditor.FloorArea>();
@@ -2429,6 +2646,26 @@ public partial class InteriorPrototype
         if (wt != null && state.environment != null)
         {
             wt.SetEyeHeight(state.environment.walkthroughEyeHeight);
+        }
+        var ts = GetTowerStacker();
+        if (ts != null && state.environment != null)
+        {
+            ts.SetTowerConfig(state.environment.totalFloors, state.environment.activeFloorIndex, state.environment.floorToFloorHeight);
+            ts.ApplyVisibilityForMode(CurrentCameraMode);
+        }
+        var soc = GetSocietyController();
+        if (soc != null)
+        {
+            string presetName = state.environment != null ? state.environment.societyPreset : "ClearPlot";
+            if (state.societyBuildings != null && state.societyBuildings.Count > 0)
+            {
+                soc.ImportBuildings(state.societyBuildings, presetName);
+            }
+            else
+            {
+                soc.ApplySocietyPreset(presetName);
+            }
+            if (ts != null) soc.SyncGroundElevation(ts.GroundElevationY);
         }
 
         wallsVisible = true;
@@ -3199,7 +3436,7 @@ public class WalkthroughController : MonoBehaviour
     [SerializeField] private float mouseSensitivity = 2.2f;
     [SerializeField] private float minPitch = -75f;
     [SerializeField] private float maxPitch = 75f;
-    [SerializeField] private float killFloorY = -5f;
+    [SerializeField] private float killFloorY = -2.5f;
 
     private InteriorPrototype app;
     private SunlightController sun;
@@ -4245,7 +4482,2063 @@ public class LightingAtmosphereController : MonoBehaviour
 
 ---
 
-## 7. Assets/Scripts/EditorUIManager.cs
+## 7. Assets/Scripts/TowerStacker.cs
+```csharp
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+/// <summary>
+/// Headless 1-40 floor tower stacker using Relative Vertical Shifting:
+/// the active floor always remains pinned at Y = 0 while other floors shift by
+/// (f - ActiveFloorIndex) * FloorToFloorHeight and the ground anchor sits at GroundElevationY.
+/// </summary>
+public class TowerStacker : MonoBehaviour
+{
+    public const int MinFloors = 1;
+    public const int MaxFloors = 40;
+    public const float MinFloorHeight = 2.6f;
+    public const float MaxFloorHeight = 4.5f;
+    public const int IgnoreRaycastLayer = 2;
+
+    static readonly Color ShellColor = new Color(0.910f, 0.890f, 0.851f, 1f);       // #E8E3D9
+    static readonly Color PlinthColor = new Color(0.812f, 0.784f, 0.729f, 1f);      // #CFC8BA
+    static readonly Color GlassColor = new Color(0.58f, 0.70f, 0.80f, 0.32f);
+    static readonly Color HighlightColor = new Color(0.831f, 0.478f, 0.290f, 1f);   // #D47A4A
+
+    public event Action<int, int> OnTowerChanged;
+
+    [SerializeField, Range(MinFloors, MaxFloors)] int totalFloors = 1;
+    [SerializeField] int activeFloorIndex = 0;
+    [SerializeField, Range(MinFloorHeight, MaxFloorHeight)] float floorToFloorHeight = 3.0f;
+
+    public int TotalFloors => totalFloors;
+    public int ActiveFloorIndex => activeFloorIndex;
+    public float FloorToFloorHeight => floorToFloorHeight;
+    public float GroundElevationY => -activeFloorIndex * floorToFloorHeight - 0.2f;
+
+    public int ShellVertexCount =>
+        (opaqueShellMesh != null ? opaqueShellMesh.vertexCount : 0) +
+        (glassShellMesh != null ? glassShellMesh.vertexCount : 0);
+
+    public int ShellSubMeshCount =>
+        (opaqueShellMesh != null ? opaqueShellMesh.subMeshCount : 0) +
+        (glassShellMesh != null ? glassShellMesh.subMeshCount : 0);
+
+    public int StackedFloorCount => floorSlots.Count;
+    public Transform TowerRoot => towerStackRoot != null ? towerStackRoot.transform : null;
+
+    class FloorSlot
+    {
+        public GameObject root;
+        public MeshFilter opaqueFilter;
+        public MeshRenderer opaqueRenderer;
+        public GameObject glassObj;
+        public MeshFilter glassFilter;
+        public MeshRenderer glassRenderer;
+        public int floorIndex;
+    }
+
+    GameObject towerStackRoot;
+    readonly List<FloorSlot> floorSlots = new List<FloorSlot>();
+
+    GameObject overhangObj;
+    BoxCollider overhangCollider;
+    GameObject roofParapetObj;
+    MeshFilter roofParapetFilter;
+    MeshRenderer roofParapetRenderer;
+    GameObject plinthObj;
+    MeshFilter plinthFilter;
+    MeshRenderer plinthRenderer;
+    GameObject highlightRingObj;
+    MeshFilter highlightRingFilter;
+    MeshRenderer highlightRingRenderer;
+
+    Mesh opaqueShellMesh;
+    Mesh glassShellMesh;
+    Mesh roofParapetMesh;
+    Mesh plinthMesh;
+    Mesh highlightRingMesh;
+
+    Material opaqueShellMaterial;
+    Material plinthMaterial;
+    Material glassMaterial;
+    Material highlightRingMaterial;
+
+    Vector2 footprintCenter = Vector2.zero;
+    Vector2 footprintSize = new Vector2(8f, 6f);
+    float shellWallHeight = 2.8f;
+    InteriorPrototype.CameraMode currentCameraMode = InteriorPrototype.CameraMode.Orbit;
+
+    public void SetTotalFloors(int floors)
+    {
+        int clamped = Mathf.Clamp(floors, MinFloors, MaxFloors);
+        int clampedActive = Mathf.Clamp(activeFloorIndex, 0, clamped - 1);
+        if (clamped == totalFloors && clampedActive == activeFloorIndex && towerStackRoot != null)
+            return;
+
+        totalFloors = clamped;
+        activeFloorIndex = clampedActive;
+        RefreshStack();
+        OnTowerChanged?.Invoke(totalFloors, activeFloorIndex);
+    }
+
+    public void SetActiveFloor(int floorIndex)
+    {
+        int clamped = Mathf.Clamp(floorIndex, 0, Mathf.Max(0, totalFloors - 1));
+        if (clamped == activeFloorIndex && towerStackRoot != null)
+            return;
+
+        activeFloorIndex = clamped;
+        RefreshStack();
+        OnTowerChanged?.Invoke(totalFloors, activeFloorIndex);
+    }
+
+    public void SetFloorToFloorHeight(float meters)
+    {
+        float clamped = Mathf.Clamp(meters, MinFloorHeight, MaxFloorHeight);
+        if (Mathf.Approximately(clamped, floorToFloorHeight) && towerStackRoot != null)
+            return;
+
+        floorToFloorHeight = clamped;
+        RefreshStack();
+        OnTowerChanged?.Invoke(totalFloors, activeFloorIndex);
+    }
+
+    public void SetTowerConfig(int totalFloors, int activeFloorIndex, float floorToFloorHeight)
+    {
+        this.totalFloors = Mathf.Clamp(totalFloors, MinFloors, MaxFloors);
+        this.activeFloorIndex = Mathf.Clamp(activeFloorIndex, 0, this.totalFloors - 1);
+        this.floorToFloorHeight = Mathf.Clamp(floorToFloorHeight, MinFloorHeight, MaxFloorHeight);
+        RefreshStack();
+        OnTowerChanged?.Invoke(this.totalFloors, this.activeFloorIndex);
+    }
+
+    public void RebuildFromActivePlan(FloorPlanEditor.Plan plan, float fallbackW, float fallbackD, float fallbackH)
+    {
+        EnsureMaterials();
+
+        var opaqueCombines = new List<CombineInstance>();
+        var glassCombines = new List<CombineInstance>();
+
+        GameObject tempCube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        Mesh unitCubeMesh = tempCube.GetComponent<MeshFilter>().sharedMesh;
+
+        bool hasBounds = false;
+        Vector2 minXZ = new Vector2(float.MaxValue, float.MaxValue);
+        Vector2 maxXZ = new Vector2(float.MinValue, float.MinValue);
+
+        void ExpandBounds(Vector3 center, Vector3 size, Quaternion rot)
+        {
+            Vector3 hx = rot * new Vector3(size.x * 0.5f, 0f, 0f);
+            Vector3 hz = rot * new Vector3(0f, 0f, size.z * 0.5f);
+            float ex = Mathf.Abs(hx.x) + Mathf.Abs(hz.x);
+            float ez = Mathf.Abs(hx.z) + Mathf.Abs(hz.z);
+            minXZ.x = Mathf.Min(minXZ.x, center.x - ex);
+            maxXZ.x = Mathf.Max(maxXZ.x, center.x + ex);
+            minXZ.y = Mathf.Min(minXZ.y, center.z - ez);
+            maxXZ.y = Mathf.Max(maxXZ.y, center.z + ez);
+            hasBounds = true;
+        }
+
+        void AddBox(List<CombineInstance> target, Vector3 pos, Vector3 size, Quaternion rot, bool includeInBounds = true)
+        {
+            if (size.x < 0.001f || size.y < 0.001f || size.z < 0.001f) return;
+            target.Add(new CombineInstance
+            {
+                mesh = unitCubeMesh,
+                transform = Matrix4x4.TRS(pos, rot, size)
+            });
+            if (includeInBounds) ExpandBounds(pos, size, rot);
+        }
+
+        float w = fallbackW > 0.1f ? fallbackW : 8f;
+        float d = fallbackD > 0.1f ? fallbackD : 6f;
+        float h = fallbackH > 0.1f ? fallbackH : 2.8f;
+
+        bool usePlan = plan != null &&
+            ((plan.walls != null && plan.walls.Count > 0) ||
+             (plan.floorAreas != null && plan.floorAreas.Count > 0));
+
+        if (!usePlan)
+        {
+            shellWallHeight = h;
+            BuildDefaultRoomShell(w, d, h, AddBox, opaqueCombines, glassCombines);
+        }
+        else
+        {
+            float planW = plan.width > 0.1f ? plan.width : w;
+            float planD = plan.depth > 0.1f ? plan.depth : d;
+            float wallH = plan.height > 0.1f ? plan.height : h;
+            float wallT = plan.thickness > 0.01f ? plan.thickness : 0.15f;
+            shellWallHeight = wallH;
+
+            var balconyFloorAreaIds = new HashSet<string>();
+            if (plan.balconies != null)
+            {
+                for (int i = 0; i < plan.balconies.Count; i++)
+                {
+                    var b = plan.balconies[i];
+                    if (b != null && !string.IsNullOrEmpty(b.floorAreaId))
+                        balconyFloorAreaIds.Add(b.floorAreaId);
+                }
+            }
+
+            // 1. Floor slabs (skip balcony FloorAreas that will be built with exact balcony orientation)
+            if (plan.floorAreas != null && plan.floorAreas.Count > 0)
+            {
+                for (int i = 0; i < plan.floorAreas.Count; i++)
+                {
+                    var fa = plan.floorAreas[i];
+                    if (fa == null) continue;
+                    if (!string.IsNullOrEmpty(fa.id) && balconyFloorAreaIds.Contains(fa.id)) continue;
+                    float slabT = fa.slabThickness > 0.01f ? fa.slabThickness : 0.2f;
+                    Vector3 slabPos = new Vector3(fa.rect.center.x, fa.elevation - slabT * 0.5f, fa.rect.center.y);
+                    Vector3 slabSize = new Vector3(fa.rect.width, slabT, fa.rect.height);
+                    AddBox(opaqueCombines, slabPos, slabSize, Quaternion.identity);
+                }
+            }
+            else
+            {
+                AddBox(opaqueCombines, new Vector3(0f, -0.1f, 0f), new Vector3(planW, 0.2f, planD), Quaternion.identity);
+            }
+
+            // 2. Solid wall shells with carved door/window openings + subtle glass panes
+            if (plan.walls != null)
+            {
+                for (int i = 0; i < plan.walls.Count; i++)
+                {
+                    var wall = plan.walls[i];
+                    if (wall == null) continue;
+                    Vector2 delta = wall.b - wall.a;
+                    float length = delta.magnitude;
+                    if (length < 0.05f) continue;
+
+                    Vector2 dir = delta / length;
+                    Quaternion wallRot = Quaternion.Euler(0f, -Mathf.Atan2(delta.y, delta.x) * Mathf.Rad2Deg, 0f);
+
+                    var openings = wall.openings != null
+                        ? new List<FloorPlanEditor.Opening>(wall.openings)
+                        : new List<FloorPlanEditor.Opening>();
+                    openings.Sort((a, b) => a.center.CompareTo(b.center));
+
+                    void AddWallSegment(float start, float end, float bottom, float top)
+                    {
+                        float segLen = end - start;
+                        float segH = top - bottom;
+                        if (segLen < 0.005f || segH < 0.005f) return;
+                        Vector2 mid = wall.a + dir * ((start + end) * 0.5f);
+                        AddBox(opaqueCombines, new Vector3(mid.x, (bottom + top) * 0.5f, mid.y), new Vector3(segLen, segH, wallT), wallRot);
+                    }
+
+                    float cursor = 0f;
+                    for (int oi = 0; oi < openings.Count; oi++)
+                    {
+                        var o = openings[oi];
+                        if (o == null) continue;
+                        float left = Mathf.Clamp(o.center - o.width * 0.5f, cursor, length);
+                        float right = Mathf.Clamp(o.center + o.width * 0.5f, left, length);
+                        float sill = Mathf.Clamp(o.sill, 0f, wallH);
+                        float top = Mathf.Clamp(o.sill + o.height, sill, wallH);
+
+                        AddWallSegment(cursor, left, 0f, wallH);
+                        AddWallSegment(left, right, 0f, sill);
+                        AddWallSegment(left, right, top, wallH);
+
+                        // Subtle window/balcony glass pane inside opening
+                        float openW = right - left;
+                        float openH = top - sill;
+                        if (openW > 0.05f && openH > 0.05f)
+                        {
+                            Vector2 mid = wall.a + dir * ((left + right) * 0.5f);
+                            AddBox(glassCombines, new Vector3(mid.x, (sill + top) * 0.5f, mid.y), new Vector3(openW, openH, 0.025f), wallRot, includeInBounds: false);
+                        }
+
+                        cursor = right;
+                    }
+                    AddWallSegment(cursor, length, 0f, wallH);
+                }
+            }
+
+            // 3. Balconies & simplified railing massing (handrail + parapet slab)
+            if (plan.balconies != null && plan.walls != null)
+            {
+                for (int i = 0; i < plan.balconies.Count; i++)
+                {
+                    var b = plan.balconies[i];
+                    if (b == null || string.IsNullOrEmpty(b.hostWallId)) continue;
+                    var host = plan.walls.Find(wl => wl != null && wl.id == b.hostWallId);
+                    if (host == null) continue;
+
+                    Vector2 hostDelta = host.b - host.a;
+                    if (hostDelta.sqrMagnitude < 0.0001f) continue;
+
+                    Vector2 wallDir = hostDelta.normalized;
+                    Vector2 wallNormal = new Vector2(-wallDir.y, wallDir.x) * (b.outwardSign >= 0 ? 1f : -1f);
+                    Vector2 attachPt = host.a + wallDir * b.offsetAlongWall;
+                    Vector2 balconyCenter = attachPt + wallDir * (b.width * 0.5f) + wallNormal * (b.depth * 0.5f);
+
+                    Vector3 worldForward = new Vector3(wallNormal.x, 0f, wallNormal.y);
+                    Quaternion balcRot = Quaternion.LookRotation(worldForward, Vector3.up);
+                    Vector3 balcOrigin = new Vector3(balconyCenter.x, b.elevation, balconyCenter.y);
+
+                    float slabT = b.slabThickness > 0.01f ? b.slabThickness : 0.2f;
+                    AddBox(opaqueCombines,
+                        balcOrigin + balcRot * new Vector3(0f, -slabT * 0.5f, 0f),
+                        new Vector3(b.width, slabT, b.depth),
+                        balcRot);
+
+                    if (b.railing != null)
+                    {
+                        float rh = b.railing.height > 0.1f ? b.railing.height : 1.05f;
+                        float hw = b.width * 0.5f;
+                        float hd = b.depth * 0.5f;
+                        bool isGlass = string.Equals(b.railing.style, "Glass", StringComparison.OrdinalIgnoreCase);
+
+                        void AddSimplifiedRailingEdge(Vector3 localCenter, float edgeLen, bool alongLocalX)
+                        {
+                            if (edgeLen < 0.05f) return;
+                            float railH = 0.05f;
+                            float railThick = 0.06f;
+                            float parapetH = Mathf.Max(0.05f, rh - railH);
+                            float parapetThick = isGlass ? 0.025f : 0.06f;
+
+                            Vector3 railSize = alongLocalX ? new Vector3(edgeLen, railH, railThick) : new Vector3(railThick, railH, edgeLen);
+                            Vector3 railPos = balcOrigin + balcRot * (localCenter + new Vector3(0f, rh - railH * 0.5f, 0f));
+                            AddBox(opaqueCombines, railPos, railSize, balcRot, includeInBounds: false);
+
+                            Vector3 parapetSize = alongLocalX ? new Vector3(edgeLen, parapetH, parapetThick) : new Vector3(parapetThick, parapetH, edgeLen);
+                            Vector3 parapetPos = balcOrigin + balcRot * (localCenter + new Vector3(0f, parapetH * 0.5f, 0f));
+                            AddBox(isGlass ? glassCombines : opaqueCombines, parapetPos, parapetSize, balcRot, includeInBounds: false);
+                        }
+
+                        if (b.railing.hasLeft) AddSimplifiedRailingEdge(new Vector3(-hw, 0f, 0f), b.depth, alongLocalX: false);
+                        if (b.railing.hasFront) AddSimplifiedRailingEdge(new Vector3(0f, 0f, hd), b.width, alongLocalX: true);
+                        if (b.railing.hasRight) AddSimplifiedRailingEdge(new Vector3(hw, 0f, 0f), b.depth, alongLocalX: false);
+                    }
+                }
+            }
+        }
+
+        if (hasBounds)
+        {
+            footprintCenter = (minXZ + maxXZ) * 0.5f;
+            footprintSize = new Vector2(Mathf.Max(1f, maxXZ.x - minXZ.x), Mathf.Max(1f, maxXZ.y - minXZ.y));
+        }
+        else
+        {
+            footprintCenter = Vector2.zero;
+            footprintSize = new Vector2(w, d);
+        }
+
+        ReplaceMesh(ref opaqueShellMesh, CombineBoxes("TowerFloorShell_Opaque", opaqueCombines));
+        ReplaceMesh(ref glassShellMesh, glassCombines.Count > 0 ? CombineBoxes("TowerFloorShell_Glass", glassCombines) : null);
+        ReplaceMesh(ref roofParapetMesh, BuildRoofParapetMesh(unitCubeMesh, footprintCenter, footprintSize));
+        ReplaceMesh(ref plinthMesh, BuildPlinthMesh(unitCubeMesh, footprintCenter, footprintSize));
+        ReplaceMesh(ref highlightRingMesh, BuildHighlightRingMesh(unitCubeMesh, footprintCenter, footprintSize));
+
+        DestroyImmediate(tempCube);
+
+        RefreshStack();
+    }
+
+    public void ApplyVisibilityForMode(InteriorPrototype.CameraMode mode)
+    {
+        currentCameraMode = mode;
+
+        bool isInteriorEditMode =
+            mode == InteriorPrototype.CameraMode.Orbit ||
+            mode == InteriorPrototype.CameraMode.TopDown;
+        bool isOverview = mode == InteriorPrototype.CameraMode.TowerOverview;
+
+        for (int i = 0; i < floorSlots.Count; i++)
+        {
+            var slot = floorSlots[i];
+            if (slot == null || slot.opaqueRenderer == null) continue;
+
+            bool isAboveActive = slot.floorIndex > activeFloorIndex;
+            if (isInteriorEditMode && isAboveActive)
+            {
+                slot.opaqueRenderer.enabled = true;
+                slot.opaqueRenderer.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+                if (slot.glassRenderer != null) slot.glassRenderer.enabled = false;
+            }
+            else
+            {
+                slot.opaqueRenderer.enabled = true;
+                slot.opaqueRenderer.shadowCastingMode = ShadowCastingMode.On;
+                if (slot.glassRenderer != null)
+                {
+                    slot.glassRenderer.enabled = glassShellMesh != null;
+                    slot.glassRenderer.shadowCastingMode = ShadowCastingMode.Off;
+                }
+            }
+        }
+
+        if (plinthRenderer != null)
+        {
+            plinthRenderer.enabled = true;
+            plinthRenderer.shadowCastingMode = ShadowCastingMode.On;
+        }
+
+        if (roofParapetRenderer != null)
+        {
+            if (isInteriorEditMode)
+            {
+                roofParapetRenderer.enabled = totalFloors > 1 || activeFloorIndex < totalFloors - 1;
+                roofParapetRenderer.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+            }
+            else
+            {
+                roofParapetRenderer.enabled = true;
+                roofParapetRenderer.shadowCastingMode = ShadowCastingMode.On;
+            }
+        }
+
+        if (highlightRingRenderer != null)
+        {
+            highlightRingRenderer.enabled = isOverview;
+            highlightRingRenderer.shadowCastingMode = ShadowCastingMode.Off;
+        }
+    }
+
+    void BuildDefaultRoomShell(
+        float w,
+        float d,
+        float h,
+        Action<List<CombineInstance>, Vector3, Vector3, Quaternion, bool> addBox,
+        List<CombineInstance> opaque,
+        List<CombineInstance> glass)
+    {
+        const float t = 0.15f;
+        float hw = w * 0.5f;
+        float hd = d * 0.5f;
+
+        // Floor slab
+        addBox(opaque, new Vector3(0f, -0.1f, 0f), new Vector3(w, 0.2f, d), Quaternion.identity, true);
+
+        // Left & right walls
+        addBox(opaque, new Vector3(-hw, h * 0.5f, 0f), new Vector3(t, h, d), Quaternion.identity, true);
+        addBox(opaque, new Vector3(hw, h * 0.5f, 0f), new Vector3(t, h, d), Quaternion.identity, true);
+
+        // Back wall (-Z) with centered 1.0m x 2.1m door opening
+        float doorW = Mathf.Min(1.0f, w * 0.5f);
+        float doorH = Mathf.Min(2.1f, h);
+        float backSideW = (w - doorW) * 0.5f;
+        if (backSideW > 0.01f)
+        {
+            addBox(opaque, new Vector3(-hw + backSideW * 0.5f, h * 0.5f, -hd), new Vector3(backSideW, h, t), Quaternion.identity, true);
+            addBox(opaque, new Vector3(hw - backSideW * 0.5f, h * 0.5f, -hd), new Vector3(backSideW, h, t), Quaternion.identity, true);
+        }
+        if (h - doorH > 0.01f)
+        {
+            addBox(opaque, new Vector3(0f, (doorH + h) * 0.5f, -hd), new Vector3(doorW, h - doorH, t), Quaternion.identity, true);
+        }
+
+        // Front wall (+Z) with centered 2.0m x 1.2m window (sill 1.0m)
+        float winW = Mathf.Min(2.0f, w * 0.6f);
+        float sillH = Mathf.Min(1.0f, h * 0.4f);
+        float winTop = Mathf.Min(sillH + 1.2f, h);
+        float frontSideW = (w - winW) * 0.5f;
+        if (frontSideW > 0.01f)
+        {
+            addBox(opaque, new Vector3(-hw + frontSideW * 0.5f, h * 0.5f, hd), new Vector3(frontSideW, h, t), Quaternion.identity, true);
+            addBox(opaque, new Vector3(hw - frontSideW * 0.5f, h * 0.5f, hd), new Vector3(frontSideW, h, t), Quaternion.identity, true);
+        }
+        if (sillH > 0.01f)
+        {
+            addBox(opaque, new Vector3(0f, sillH * 0.5f, hd), new Vector3(winW, sillH, t), Quaternion.identity, true);
+        }
+        if (h - winTop > 0.01f)
+        {
+            addBox(opaque, new Vector3(0f, (winTop + h) * 0.5f, hd), new Vector3(winW, h - winTop, t), Quaternion.identity, true);
+        }
+        if (winTop - sillH > 0.05f)
+        {
+            addBox(glass, new Vector3(0f, (sillH + winTop) * 0.5f, hd), new Vector3(winW, winTop - sillH, 0.025f), Quaternion.identity, false);
+        }
+    }
+
+    void RefreshStack()
+    {
+        EnsureMaterials();
+        if (opaqueShellMesh == null)
+        {
+            RebuildFromActivePlan(null, footprintSize.x, footprintSize.y, shellWallHeight);
+            return;
+        }
+
+        EnsureRootAndAccessories();
+
+        int neededSlots = Mathf.Max(0, totalFloors - 1);
+
+        while (floorSlots.Count < neededSlots)
+        {
+            floorSlots.Add(CreateFloorSlot());
+        }
+        while (floorSlots.Count > neededSlots)
+        {
+            int last = floorSlots.Count - 1;
+            var slot = floorSlots[last];
+            floorSlots.RemoveAt(last);
+            if (slot != null && slot.root != null)
+            {
+                slot.root.SetActive(false);
+                slot.root.transform.SetParent(null, false);
+                SafeDestroy(slot.root);
+            }
+        }
+
+        int slotIdx = 0;
+        for (int f = 0; f < totalFloors; f++)
+        {
+            if (f == activeFloorIndex) continue;
+
+            var slot = floorSlots[slotIdx++];
+            slot.floorIndex = f;
+            slot.root.name = "Floor_" + (f + 1);
+            slot.root.transform.localPosition = new Vector3(0f, (f - activeFloorIndex) * floorToFloorHeight, 0f);
+            slot.root.transform.localRotation = Quaternion.identity;
+
+            if (slot.opaqueFilter != null) slot.opaqueFilter.sharedMesh = opaqueShellMesh;
+            if (slot.opaqueRenderer != null) slot.opaqueRenderer.sharedMaterial = opaqueShellMaterial;
+
+            if (glassShellMesh != null)
+            {
+                if (slot.glassObj == null)
+                {
+                    slot.glassObj = new GameObject("Glass");
+                    slot.glassObj.transform.SetParent(slot.root.transform, false);
+                    slot.glassFilter = slot.glassObj.AddComponent<MeshFilter>();
+                    slot.glassRenderer = slot.glassObj.AddComponent<MeshRenderer>();
+                    slot.glassRenderer.sharedMaterial = glassMaterial;
+                    slot.glassRenderer.shadowCastingMode = ShadowCastingMode.Off;
+                    slot.glassRenderer.receiveShadows = false;
+                }
+                slot.glassFilter.sharedMesh = glassShellMesh;
+                slot.glassRenderer.sharedMaterial = glassMaterial;
+            }
+            else if (slot.glassObj != null)
+            {
+                slot.glassRenderer.enabled = false;
+            }
+        }
+
+        // Single lightweight BoxCollider on Layer 2 (Ignore Raycast) ONLY for upper overhang above active floor
+        bool hasUpperFloor = activeFloorIndex < totalFloors - 1;
+        if (overhangObj != null)
+        {
+            overhangObj.SetActive(hasUpperFloor);
+            if (hasUpperFloor && overhangCollider != null)
+            {
+                overhangObj.layer = IgnoreRaycastLayer;
+                overhangObj.transform.localPosition = Vector3.zero;
+                overhangCollider.center = new Vector3(footprintCenter.x, floorToFloorHeight - 0.1f, footprintCenter.y);
+                overhangCollider.size = new Vector3(footprintSize.x, 0.2f, footprintSize.y);
+            }
+        }
+
+        // Roof Parapet above top floor (TotalFloors - 1)
+        if (roofParapetObj != null)
+        {
+            float topFloorBaseY = (totalFloors - 1 - activeFloorIndex) * floorToFloorHeight;
+            roofParapetObj.transform.localPosition = new Vector3(0f, topFloorBaseY + shellWallHeight, 0f);
+            if (roofParapetFilter != null) roofParapetFilter.sharedMesh = roofParapetMesh;
+            if (roofParapetRenderer != null) roofParapetRenderer.sharedMaterial = opaqueShellMaterial;
+        }
+
+        // Ground Lobby Plinth below floor 0 touching GroundElevationY
+        if (plinthObj != null)
+        {
+            plinthObj.transform.localPosition = new Vector3(0f, GroundElevationY, 0f);
+            if (plinthFilter != null) plinthFilter.sharedMesh = plinthMesh;
+            if (plinthRenderer != null) plinthRenderer.sharedMaterial = plinthMaterial;
+        }
+
+        // Active Floor Highlight Ring hugging Y = 0
+        if (highlightRingObj != null)
+        {
+            highlightRingObj.transform.localPosition = Vector3.zero;
+            if (highlightRingFilter != null) highlightRingFilter.sharedMesh = highlightRingMesh;
+            if (highlightRingRenderer != null) highlightRingRenderer.sharedMaterial = highlightRingMaterial;
+        }
+
+        ApplyVisibilityForMode(currentCameraMode);
+    }
+
+    FloorSlot CreateFloorSlot()
+    {
+        var root = new GameObject("Floor_Slot");
+        root.transform.SetParent(towerStackRoot.transform, false);
+        var mf = root.AddComponent<MeshFilter>();
+        mf.sharedMesh = opaqueShellMesh;
+        var mr = root.AddComponent<MeshRenderer>();
+        mr.sharedMaterial = opaqueShellMaterial;
+        mr.receiveShadows = true;
+
+        return new FloorSlot
+        {
+            root = root,
+            opaqueFilter = mf,
+            opaqueRenderer = mr,
+            floorIndex = -1
+        };
+    }
+
+    void EnsureRootAndAccessories()
+    {
+        if (towerStackRoot == null)
+        {
+            towerStackRoot = new GameObject("TowerStackRoot");
+            towerStackRoot.transform.SetParent(transform, false);
+            towerStackRoot.transform.localPosition = Vector3.zero;
+            towerStackRoot.transform.localRotation = Quaternion.identity;
+        }
+
+        if (overhangObj == null)
+        {
+            overhangObj = new GameObject("UpperFloorOverhang");
+            overhangObj.layer = IgnoreRaycastLayer;
+            overhangObj.transform.SetParent(towerStackRoot.transform, false);
+            overhangCollider = overhangObj.AddComponent<BoxCollider>();
+        }
+
+        if (roofParapetObj == null)
+        {
+            roofParapetObj = new GameObject("RoofParapet");
+            roofParapetObj.transform.SetParent(towerStackRoot.transform, false);
+            roofParapetFilter = roofParapetObj.AddComponent<MeshFilter>();
+            roofParapetRenderer = roofParapetObj.AddComponent<MeshRenderer>();
+            roofParapetRenderer.sharedMaterial = opaqueShellMaterial;
+            roofParapetRenderer.receiveShadows = true;
+        }
+
+        if (plinthObj == null)
+        {
+            plinthObj = new GameObject("GroundLobbyPlinth");
+            plinthObj.transform.SetParent(towerStackRoot.transform, false);
+            plinthFilter = plinthObj.AddComponent<MeshFilter>();
+            plinthRenderer = plinthObj.AddComponent<MeshRenderer>();
+            plinthRenderer.sharedMaterial = plinthMaterial;
+            plinthRenderer.receiveShadows = true;
+        }
+
+        if (highlightRingObj == null)
+        {
+            highlightRingObj = new GameObject("ActiveFloorHighlightRing");
+            highlightRingObj.transform.SetParent(towerStackRoot.transform, false);
+            highlightRingFilter = highlightRingObj.AddComponent<MeshFilter>();
+            highlightRingRenderer = highlightRingObj.AddComponent<MeshRenderer>();
+            highlightRingRenderer.sharedMaterial = highlightRingMaterial;
+            highlightRingRenderer.shadowCastingMode = ShadowCastingMode.Off;
+            highlightRingRenderer.receiveShadows = false;
+            highlightRingRenderer.enabled = false;
+        }
+    }
+
+    void EnsureMaterials()
+    {
+        if (opaqueShellMaterial == null)
+        {
+            Shader lit = FindLitShader();
+            opaqueShellMaterial = new Material(lit) { name = "TowerShell_Opaque", enableInstancing = true };
+            SetColor(opaqueShellMaterial, ShellColor);
+            if (opaqueShellMaterial.HasProperty("_Smoothness")) opaqueShellMaterial.SetFloat("_Smoothness", 0.15f);
+            if (opaqueShellMaterial.HasProperty("_Metallic")) opaqueShellMaterial.SetFloat("_Metallic", 0f);
+        }
+
+        if (plinthMaterial == null)
+        {
+            Shader lit = FindLitShader();
+            plinthMaterial = new Material(lit) { name = "TowerPlinth_Opaque", enableInstancing = true };
+            SetColor(plinthMaterial, PlinthColor);
+            if (plinthMaterial.HasProperty("_Smoothness")) plinthMaterial.SetFloat("_Smoothness", 0.12f);
+            if (plinthMaterial.HasProperty("_Metallic")) plinthMaterial.SetFloat("_Metallic", 0f);
+        }
+
+        if (glassMaterial == null)
+        {
+            Shader lit = FindLitShader();
+            glassMaterial = new Material(lit) { name = "TowerShell_Glass", enableInstancing = true };
+            SetColor(glassMaterial, GlassColor);
+            if (glassMaterial.HasProperty("_Surface")) glassMaterial.SetFloat("_Surface", 1f);
+            if (glassMaterial.HasProperty("_Blend")) glassMaterial.SetFloat("_Blend", 0f);
+            if (glassMaterial.HasProperty("_SrcBlend")) glassMaterial.SetFloat("_SrcBlend", (float)BlendMode.SrcAlpha);
+            if (glassMaterial.HasProperty("_DstBlend")) glassMaterial.SetFloat("_DstBlend", (float)BlendMode.OneMinusSrcAlpha);
+            if (glassMaterial.HasProperty("_ZWrite")) glassMaterial.SetFloat("_ZWrite", 0f);
+            if (glassMaterial.HasProperty("_Smoothness")) glassMaterial.SetFloat("_Smoothness", 0.85f);
+            glassMaterial.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
+            glassMaterial.renderQueue = (int)RenderQueue.Transparent;
+        }
+
+        if (highlightRingMaterial == null)
+        {
+            Shader unlit = Shader.Find("Universal Render Pipeline/Unlit");
+            if (unlit == null) unlit = Shader.Find("Unlit/Color");
+            if (unlit == null) unlit = FindLitShader();
+            highlightRingMaterial = new Material(unlit) { name = "TowerActiveFloor_Highlight", enableInstancing = true };
+            SetColor(highlightRingMaterial, HighlightColor);
+        }
+    }
+
+    static Shader FindLitShader()
+    {
+        Shader s = Shader.Find("Universal Render Pipeline/Lit");
+        if (s == null) s = Shader.Find("Standard");
+        if (s == null) s = Shader.Find("Diffuse");
+        return s;
+    }
+
+    static void SetColor(Material mat, Color color)
+    {
+        if (mat == null) return;
+        mat.color = color;
+        if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", color);
+    }
+
+    static Mesh CombineBoxes(string meshName, List<CombineInstance> combines)
+    {
+        var mesh = new Mesh { name = meshName };
+        if (combines == null || combines.Count == 0) return mesh;
+
+        int estimatedVerts = combines.Count * 24;
+        if (estimatedVerts > 65000) mesh.indexFormat = IndexFormat.UInt32;
+
+        mesh.CombineMeshes(combines.ToArray(), true, true);
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+
+    static Mesh BuildRoofParapetMesh(Mesh unitCube, Vector2 center, Vector2 size)
+    {
+        const float slabH = 0.2f;
+        const float parapetH = 1.0f;
+        const float parapetT = 0.2f;
+
+        float w = size.x + 0.16f;
+        float d = size.y + 0.16f;
+        float hw = w * 0.5f;
+        float hd = d * 0.5f;
+        float parapetY = slabH + parapetH * 0.5f;
+
+        var combines = new List<CombineInstance>(5)
+        {
+            // Roof cap slab
+            new CombineInstance
+            {
+                mesh = unitCube,
+                transform = Matrix4x4.TRS(new Vector3(center.x, slabH * 0.5f, center.y), Quaternion.identity, new Vector3(w, slabH, d))
+            },
+            // North (+Z) parapet wall
+            new CombineInstance
+            {
+                mesh = unitCube,
+                transform = Matrix4x4.TRS(new Vector3(center.x, parapetY, center.y + hd - parapetT * 0.5f), Quaternion.identity, new Vector3(w, parapetH, parapetT))
+            },
+            // South (-Z) parapet wall
+            new CombineInstance
+            {
+                mesh = unitCube,
+                transform = Matrix4x4.TRS(new Vector3(center.x, parapetY, center.y - hd + parapetT * 0.5f), Quaternion.identity, new Vector3(w, parapetH, parapetT))
+            },
+            // East (+X) parapet wall
+            new CombineInstance
+            {
+                mesh = unitCube,
+                transform = Matrix4x4.TRS(new Vector3(center.x + hw - parapetT * 0.5f, parapetY, center.y), Quaternion.identity, new Vector3(parapetT, parapetH, Mathf.Max(0.1f, d - parapetT * 2f)))
+            },
+            // West (-X) parapet wall
+            new CombineInstance
+            {
+                mesh = unitCube,
+                transform = Matrix4x4.TRS(new Vector3(center.x - hw + parapetT * 0.5f, parapetY, center.y), Quaternion.identity, new Vector3(parapetT, parapetH, Mathf.Max(0.1f, d - parapetT * 2f)))
+            }
+        };
+
+        return CombineBoxes("TowerRoofParapet", combines);
+    }
+
+    static Mesh BuildPlinthMesh(Mesh unitCube, Vector2 center, Vector2 size)
+    {
+        // 0.6m podium base below floor 0 touching GroundElevationY (top sits 0.04m above ground plane to avoid Z-fighting)
+        const float plinthH = 0.6f;
+        const float margin = 0.8f;
+        var combines = new List<CombineInstance>(1)
+        {
+            new CombineInstance
+            {
+                mesh = unitCube,
+                transform = Matrix4x4.TRS(
+                    new Vector3(center.x, 0.04f - plinthH * 0.5f, center.y),
+                    Quaternion.identity,
+                    new Vector3(size.x + margin, plinthH, size.y + margin))
+            }
+        };
+        return CombineBoxes("TowerGroundPlinth", combines);
+    }
+
+    static Mesh BuildHighlightRingMesh(Mesh unitCube, Vector2 center, Vector2 size)
+    {
+        const float ringH = 0.14f;
+        const float ringT = 0.09f;
+        const float offset = 0.10f;
+
+        float w = size.x + offset * 2f;
+        float d = size.y + offset * 2f;
+        float hw = w * 0.5f;
+        float hd = d * 0.5f;
+
+        var combines = new List<CombineInstance>(4)
+        {
+            new CombineInstance
+            {
+                mesh = unitCube,
+                transform = Matrix4x4.TRS(new Vector3(center.x, 0f, center.y + hd), Quaternion.identity, new Vector3(w + ringT, ringH, ringT))
+            },
+            new CombineInstance
+            {
+                mesh = unitCube,
+                transform = Matrix4x4.TRS(new Vector3(center.x, 0f, center.y - hd), Quaternion.identity, new Vector3(w + ringT, ringH, ringT))
+            },
+            new CombineInstance
+            {
+                mesh = unitCube,
+                transform = Matrix4x4.TRS(new Vector3(center.x + hw, 0f, center.y), Quaternion.identity, new Vector3(ringT, ringH, d + ringT))
+            },
+            new CombineInstance
+            {
+                mesh = unitCube,
+                transform = Matrix4x4.TRS(new Vector3(center.x - hw, 0f, center.y), Quaternion.identity, new Vector3(ringT, ringH, d + ringT))
+            }
+        };
+
+        return CombineBoxes("TowerActiveFloorHighlight", combines);
+    }
+
+    static void ReplaceMesh(ref Mesh target, Mesh next)
+    {
+        if (target != null) SafeDestroy(target);
+        target = next;
+    }
+
+    static void SafeDestroy(UnityEngine.Object obj)
+    {
+        if (obj == null) return;
+        if (Application.isPlaying) Destroy(obj);
+        else DestroyImmediate(obj);
+    }
+
+    void OnDestroy()
+    {
+        if (towerStackRoot != null) SafeDestroy(towerStackRoot);
+        floorSlots.Clear();
+
+        ReplaceMesh(ref opaqueShellMesh, null);
+        ReplaceMesh(ref glassShellMesh, null);
+        ReplaceMesh(ref roofParapetMesh, null);
+        ReplaceMesh(ref plinthMesh, null);
+        ReplaceMesh(ref highlightRingMesh, null);
+
+        if (opaqueShellMaterial != null) SafeDestroy(opaqueShellMaterial);
+        if (plinthMaterial != null) SafeDestroy(plinthMaterial);
+        if (glassMaterial != null) SafeDestroy(glassMaterial);
+        if (highlightRingMaterial != null) SafeDestroy(highlightRingMaterial);
+    }
+}
+
+```
+
+---
+
+## 8. Assets/Scripts/SocietyLayoutController.cs
+```csharp
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+/// <summary>
+/// Headless MonoBehaviour managing the society ground anchor (tracked to TowerStacker.GroundElevationY),
+/// architectural ground plane, landscaped park pads with low-poly trees, and neighboring tower/clubhouse
+/// massing blocks with Layer 2 (Ignore Raycast) BoxColliders for SunlightAuditUtility.
+/// </summary>
+public class SocietyLayoutController : MonoBehaviour
+{
+    [Serializable]
+    public class SocietyBuildingData
+    {
+        public string id = Guid.NewGuid().ToString("N");
+        public string label = "Tower B";
+        public string kind = "Tower";        // "Tower", "Clubhouse", "Park"
+        public Vector2 offsetXZ;             // Meters from origin on ground plane
+        public float width = 20f;
+        public float depth = 16f;
+        public int floors = 25;
+        public float floorHeight = 3.0f;
+        public float rotationY = 0f;
+        public Color color = new Color(0.86f, 0.83f, 0.78f);
+    }
+
+    public static readonly string[] PresetNames = { "ClearPlot", "HighRiseSociety", "DenseUrban" };
+
+    const int ObstructionLayer = 2; // Unity built-in "Ignore Raycast" layer
+    const float DefaultGroundElevationY = -0.2f;
+    const float GroundPlaneSize = 600f;
+    const float GroundPlaneThickness = 0.1f;
+    const float PlotPadWidth = 26f;
+    const float PlotPadDepth = 22f;
+    const float PlotPadHeight = 0.06f;
+    const float ParkPadHeight = 0.08f;
+    const int MinBuildingFloors = 1;
+    const int MaxBuildingFloors = 60;
+
+    static readonly int BaseColorId = Shader.PropertyToID("_BaseColor");
+    static readonly int SmoothnessId = Shader.PropertyToID("_Smoothness");
+    static readonly int MetallicId = Shader.PropertyToID("_Metallic");
+
+    static readonly Color GroundColor = Hex(0xE2, 0xDF, 0xD7);
+    static readonly Color PlotPadColor = Hex(0xD4, 0xCF, 0xC4);
+    static readonly Color ParkLawnColor = Hex(0x9B, 0xB5, 0x8E);
+    static readonly Color TrunkColor = Hex(0x7B, 0x66, 0x52);
+    static readonly Color CrownColorA = Hex(0x7A, 0x99, 0x6C);
+    static readonly Color CrownColorB = Hex(0x6D, 0x8C, 0x61);
+    static readonly Color FloorBandColor = Hex(0xB8, 0xB1, 0xA4);
+
+    public event Action OnSocietyChanged;
+
+    public string ActivePreset { get; private set; } = "ClearPlot";
+    public Transform GroundAnchor
+    {
+        get
+        {
+            EnsureGroundRoot();
+            return societyGroundRoot;
+        }
+    }
+
+    Transform societyGroundRoot;
+    Transform buildingsRoot;
+    TowerStacker towerStacker;
+    bool subscribedToTower;
+
+    readonly List<SocietyBuildingData> buildings = new List<SocietyBuildingData>();
+    readonly Dictionary<string, GameObject> buildingObjects = new Dictionary<string, GameObject>();
+    readonly Dictionary<string, Mesh> buildingBandMeshes = new Dictionary<string, Mesh>();
+    readonly Dictionary<long, Material> materialCache = new Dictionary<long, Material>();
+
+    void Awake()
+    {
+        EnsureGroundRoot();
+        ResolveTowerStacker();
+        SyncGroundElevation(towerStacker != null ? towerStacker.GroundElevationY : DefaultGroundElevationY);
+    }
+
+    void OnEnable()
+    {
+        EnsureGroundRoot();
+        ResolveTowerStacker();
+        EnsureTowerSubscription();
+        if (towerStacker != null)
+        {
+            SyncGroundElevation(towerStacker.GroundElevationY);
+        }
+    }
+
+    void Start()
+    {
+        EnsureGroundRoot();
+        ResolveTowerStacker();
+        EnsureTowerSubscription();
+        SyncGroundElevation(towerStacker != null ? towerStacker.GroundElevationY : DefaultGroundElevationY);
+    }
+
+    void OnDisable()
+    {
+        UnsubscribeTower();
+    }
+
+    void OnDestroy()
+    {
+        UnsubscribeTower();
+        DestroyAllBuildingVisuals();
+
+        foreach (var kv in materialCache)
+        {
+            SafeDestroy(kv.Value);
+        }
+        materialCache.Clear();
+
+        if (societyGroundRoot != null)
+        {
+            SafeDestroy(societyGroundRoot.gameObject);
+            societyGroundRoot = null;
+            buildingsRoot = null;
+        }
+    }
+
+    public void SyncGroundElevation(float groundY)
+    {
+        if (!float.IsFinite(groundY)) return;
+        EnsureGroundRoot();
+        Vector3 pos = societyGroundRoot.localPosition;
+        if (Mathf.Approximately(pos.y, groundY)) return;
+        societyGroundRoot.localPosition = new Vector3(0f, groundY, 0f);
+        Physics.SyncTransforms();
+    }
+
+    public void ApplySocietyPreset(string presetName)
+    {
+        EnsureGroundRoot();
+        string canonical = NormalizePresetName(presetName);
+
+        ClearBuildingsInternal();
+        ActivePreset = canonical;
+
+        if (canonical == "HighRiseSociety")
+        {
+            AddBuildingInternal(new SocietyBuildingData
+            {
+                id = "preset-hrs-park",
+                label = "Central Park",
+                kind = "Park",
+                offsetXZ = new Vector2(0f, 26f),
+                width = 36f,
+                depth = 28f,
+                floors = 0,
+                floorHeight = 3.0f,
+                rotationY = 0f,
+                color = ParkLawnColor
+            });
+            AddBuildingInternal(new SocietyBuildingData
+            {
+                id = "preset-hrs-tower-b",
+                label = "Tower B (East)",
+                kind = "Tower",
+                offsetXZ = new Vector2(28f, 6f),
+                width = 20f,
+                depth = 16f,
+                floors = 30,
+                floorHeight = 3.0f,
+                rotationY = 0f,
+                color = new Color(0.86f, 0.83f, 0.78f)
+            });
+            AddBuildingInternal(new SocietyBuildingData
+            {
+                id = "preset-hrs-tower-c",
+                label = "Tower C (West)",
+                kind = "Tower",
+                offsetXZ = new Vector2(-30f, 10f),
+                width = 20f,
+                depth = 16f,
+                floors = 35,
+                floorHeight = 3.0f,
+                rotationY = 0f,
+                color = new Color(0.84f, 0.80f, 0.75f)
+            });
+            AddBuildingInternal(new SocietyBuildingData
+            {
+                id = "preset-hrs-tower-d",
+                label = "Tower D (South-East)",
+                kind = "Tower",
+                offsetXZ = new Vector2(24f, -26f),
+                width = 18f,
+                depth = 16f,
+                floors = 22,
+                floorHeight = 3.0f,
+                rotationY = 0f,
+                color = new Color(0.87f, 0.84f, 0.79f)
+            });
+            AddBuildingInternal(new SocietyBuildingData
+            {
+                id = "preset-hrs-clubhouse",
+                label = "Clubhouse",
+                kind = "Clubhouse",
+                offsetXZ = new Vector2(-18f, 34f),
+                width = 16f,
+                depth = 12f,
+                floors = 3,
+                floorHeight = 3.2f,
+                rotationY = 0f,
+                color = new Color(0.82f, 0.77f, 0.71f)
+            });
+        }
+        else if (canonical == "DenseUrban")
+        {
+            AddBuildingInternal(new SocietyBuildingData
+            {
+                id = "preset-du-east",
+                label = "East Block (28F)",
+                kind = "Tower",
+                offsetXZ = new Vector2(16f, 4f),
+                width = 16f,
+                depth = 18f,
+                floors = 28,
+                floorHeight = 3.0f,
+                rotationY = 0f,
+                color = new Color(0.84f, 0.81f, 0.76f)
+            });
+            AddBuildingInternal(new SocietyBuildingData
+            {
+                id = "preset-du-west",
+                label = "West Block (32F)",
+                kind = "Tower",
+                offsetXZ = new Vector2(-16f, 4f),
+                width = 16f,
+                depth = 18f,
+                floors = 32,
+                floorHeight = 3.0f,
+                rotationY = 0f,
+                color = new Color(0.82f, 0.79f, 0.74f)
+            });
+            AddBuildingInternal(new SocietyBuildingData
+            {
+                id = "preset-du-south",
+                label = "South Block (24F)",
+                kind = "Tower",
+                offsetXZ = new Vector2(0f, -17f),
+                width = 20f,
+                depth = 14f,
+                floors = 24,
+                floorHeight = 3.0f,
+                rotationY = 0f,
+                color = new Color(0.86f, 0.83f, 0.78f)
+            });
+            AddBuildingInternal(new SocietyBuildingData
+            {
+                id = "preset-du-ne",
+                label = "North-East Block (20F)",
+                kind = "Tower",
+                offsetXZ = new Vector2(15f, 20f),
+                width = 16f,
+                depth = 16f,
+                floors = 20,
+                floorHeight = 3.0f,
+                rotationY = 0f,
+                color = new Color(0.85f, 0.82f, 0.77f)
+            });
+        }
+
+        Physics.SyncTransforms();
+        OnSocietyChanged?.Invoke();
+    }
+
+    public string CycleSocietyPreset()
+    {
+        int currentIndex = -1;
+        for (int i = 0; i < PresetNames.Length; i++)
+        {
+            if (string.Equals(PresetNames[i], ActivePreset, StringComparison.OrdinalIgnoreCase))
+            {
+                currentIndex = i;
+                break;
+            }
+        }
+
+        int nextIndex = (currentIndex + 1) % PresetNames.Length;
+        ApplySocietyPreset(PresetNames[nextIndex]);
+        return ActivePreset;
+    }
+
+    public SocietyBuildingData AddBuilding(SocietyBuildingData data)
+    {
+        if (data == null) return null;
+        EnsureGroundRoot();
+
+        SocietyBuildingData stored = AddBuildingInternal(data);
+        ActivePreset = "Custom";
+        Physics.SyncTransforms();
+        OnSocietyChanged?.Invoke();
+        return CloneBuilding(stored);
+    }
+
+    public bool UpdateBuildingFloors(string id, int newFloors)
+    {
+        if (string.IsNullOrEmpty(id)) return false;
+
+        int idx = FindBuildingIndex(id);
+        if (idx < 0) return false;
+
+        SocietyBuildingData entry = buildings[idx];
+        if (IsParkKind(entry.kind)) return false;
+
+        int clamped = Mathf.Clamp(newFloors, MinBuildingFloors, MaxBuildingFloors);
+        entry.floors = clamped;
+
+        DestroyBuildingVisual(entry.id);
+        BuildBuildingVisual(entry);
+
+        ActivePreset = "Custom";
+        Physics.SyncTransforms();
+        OnSocietyChanged?.Invoke();
+        return true;
+    }
+
+    public bool RemoveBuilding(string id)
+    {
+        if (string.IsNullOrEmpty(id)) return false;
+
+        int idx = FindBuildingIndex(id);
+        if (idx < 0) return false;
+
+        string removedId = buildings[idx].id;
+        buildings.RemoveAt(idx);
+        DestroyBuildingVisual(removedId);
+
+        ActivePreset = buildings.Count == 0 ? "ClearPlot" : "Custom";
+        Physics.SyncTransforms();
+        OnSocietyChanged?.Invoke();
+        return true;
+    }
+
+    public void ClearBuildings()
+    {
+        EnsureGroundRoot();
+        ClearBuildingsInternal();
+        ActivePreset = "ClearPlot";
+        Physics.SyncTransforms();
+        OnSocietyChanged?.Invoke();
+    }
+
+    public List<SocietyBuildingData> ExportBuildings()
+    {
+        var result = new List<SocietyBuildingData>(buildings.Count);
+        for (int i = 0; i < buildings.Count; i++)
+        {
+            result.Add(CloneBuilding(buildings[i]));
+        }
+        return result;
+    }
+
+    public void ImportBuildings(List<SocietyBuildingData> list, string presetLabel = "Custom")
+    {
+        EnsureGroundRoot();
+        ClearBuildingsInternal();
+
+        if (list != null)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i] != null)
+                {
+                    AddBuildingInternal(list[i]);
+                }
+            }
+        }
+
+        ActivePreset = string.IsNullOrWhiteSpace(presetLabel) ? "Custom" : presetLabel.Trim();
+        Physics.SyncTransforms();
+        OnSocietyChanged?.Invoke();
+    }
+
+    void ResolveTowerStacker()
+    {
+        if (towerStacker != null) return;
+        towerStacker = GetComponent<TowerStacker>();
+        if (towerStacker == null)
+        {
+            towerStacker = FindAnyObjectByType<TowerStacker>();
+        }
+    }
+
+    void EnsureTowerSubscription()
+    {
+        if (subscribedToTower || towerStacker == null) return;
+        towerStacker.OnTowerChanged += HandleTowerChanged;
+        subscribedToTower = true;
+    }
+
+    void UnsubscribeTower()
+    {
+        if (!subscribedToTower) return;
+        if (towerStacker != null)
+        {
+            towerStacker.OnTowerChanged -= HandleTowerChanged;
+        }
+        subscribedToTower = false;
+    }
+
+    void HandleTowerChanged(int totalFloors, int activeFloorIndex)
+    {
+        if (towerStacker != null)
+        {
+            SyncGroundElevation(towerStacker.GroundElevationY);
+        }
+    }
+
+    void EnsureGroundRoot()
+    {
+        if (societyGroundRoot != null) return;
+
+        var rootGo = new GameObject("SocietyGroundRoot");
+        rootGo.transform.SetParent(transform, false);
+        rootGo.transform.localPosition = new Vector3(0f, DefaultGroundElevationY, 0f);
+        societyGroundRoot = rootGo.transform;
+
+        // 600m x 600m architectural ground plane (matte, receives shadows, no collider, no SurfaceClassifier)
+        var groundPlane = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        groundPlane.name = "SocietyGroundPlane";
+        groundPlane.transform.SetParent(societyGroundRoot, false);
+        groundPlane.transform.localPosition = new Vector3(0f, -GroundPlaneThickness * 0.5f, 0f);
+        groundPlane.transform.localScale = new Vector3(GroundPlaneSize, GroundPlaneThickness, GroundPlaneSize);
+        RemoveCollider(groundPlane);
+        ConfigureRenderer(groundPlane, GetSharedMaterial(GroundColor, 0.06f), ShadowCastingMode.Off, true);
+
+        // Subtle plot pad beneath the active tower
+        var plotPad = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        plotPad.name = "TowerPlotPad";
+        plotPad.transform.SetParent(societyGroundRoot, false);
+        plotPad.transform.localPosition = new Vector3(0f, PlotPadHeight * 0.5f, 0f);
+        plotPad.transform.localScale = new Vector3(PlotPadWidth, PlotPadHeight, PlotPadDepth);
+        RemoveCollider(plotPad);
+        ConfigureRenderer(plotPad, GetSharedMaterial(PlotPadColor, 0.10f), ShadowCastingMode.Off, true);
+
+        var buildingsGo = new GameObject("SocietyBuildings");
+        buildingsGo.transform.SetParent(societyGroundRoot, false);
+        buildingsRoot = buildingsGo.transform;
+    }
+
+    SocietyBuildingData AddBuildingInternal(SocietyBuildingData raw)
+    {
+        SocietyBuildingData data = SanitizeBuilding(raw);
+
+        int existingIdx = FindBuildingIndex(data.id);
+        if (existingIdx >= 0)
+        {
+            DestroyBuildingVisual(data.id);
+            buildings[existingIdx] = data;
+        }
+        else
+        {
+            buildings.Add(data);
+        }
+
+        BuildBuildingVisual(data);
+        return data;
+    }
+
+    void ClearBuildingsInternal()
+    {
+        DestroyAllBuildingVisuals();
+        buildings.Clear();
+    }
+
+    void BuildBuildingVisual(SocietyBuildingData data)
+    {
+        EnsureGroundRoot();
+
+        if (IsParkKind(data.kind))
+        {
+            BuildParkVisual(data);
+        }
+        else
+        {
+            BuildMassingVisual(data);
+        }
+    }
+
+    void BuildParkVisual(SocietyBuildingData data)
+    {
+        var parkRoot = new GameObject(data.label);
+        parkRoot.transform.SetParent(buildingsRoot, false);
+        parkRoot.transform.localPosition = new Vector3(data.offsetXZ.x, 0f, data.offsetXZ.y);
+        parkRoot.transform.localRotation = Quaternion.Euler(0f, data.rotationY, 0f);
+
+        // Raised green lawn pad (no collider)
+        var lawn = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        lawn.name = "LawnPad";
+        lawn.transform.SetParent(parkRoot.transform, false);
+        lawn.transform.localPosition = new Vector3(0f, ParkPadHeight * 0.5f, 0f);
+        lawn.transform.localScale = new Vector3(data.width, ParkPadHeight, data.depth);
+        RemoveCollider(lawn);
+        Color lawnColor = data.color.a > 0.01f ? data.color : ParkLawnColor;
+        ConfigureRenderer(lawn, GetSharedMaterial(lawnColor, 0.08f), ShadowCastingMode.Off, true);
+
+        // 4-8 lightweight deterministic low-poly trees (cylinder trunk + sphere crown, no colliders)
+        float area = data.width * data.depth;
+        int treeCount = Mathf.Clamp(Mathf.RoundToInt(area / 140f), 4, 8);
+        uint seed = HashString(data.id + "|" + data.label);
+
+        float marginX = Mathf.Min(3.0f, data.width * 0.22f);
+        float marginZ = Mathf.Min(3.0f, data.depth * 0.22f);
+        float spanX = Mathf.Max(0.5f, data.width * 0.5f - marginX);
+        float spanZ = Mathf.Max(0.5f, data.depth * 0.5f - marginZ);
+
+        Material trunkMat = GetSharedMaterial(TrunkColor, 0.08f);
+        Material crownMatA = GetSharedMaterial(CrownColorA, 0.10f);
+        Material crownMatB = GetSharedMaterial(CrownColorB, 0.10f);
+
+        int cols = Mathf.CeilToInt(Mathf.Sqrt(treeCount));
+        int rows = Mathf.CeilToInt((float)treeCount / cols);
+
+        for (int i = 0; i < treeCount; i++)
+        {
+            int col = i % cols;
+            int row = i / cols;
+
+            float u = cols > 1 ? ((col + 0.5f) / cols) * 2f - 1f : 0f;
+            float v = rows > 1 ? ((row + 0.5f) / rows) * 2f - 1f : 0f;
+
+            float jitterX = (NextFloat01(ref seed) - 0.5f) * (1.1f / Mathf.Max(1, cols));
+            float jitterZ = (NextFloat01(ref seed) - 0.5f) * (1.1f / Mathf.Max(1, rows));
+
+            float tx = Mathf.Clamp(u + jitterX, -1f, 1f) * spanX;
+            float tz = Mathf.Clamp(v + jitterZ, -1f, 1f) * spanZ;
+
+            float trunkHeight = Mathf.Lerp(2.2f, 3.2f, NextFloat01(ref seed));
+            float trunkDiameter = Mathf.Lerp(0.32f, 0.44f, NextFloat01(ref seed));
+            float crownDiameter = Mathf.Lerp(2.6f, 3.8f, NextFloat01(ref seed));
+
+            var trunk = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            trunk.name = "TreeTrunk_" + (i + 1);
+            trunk.transform.SetParent(parkRoot.transform, false);
+            trunk.transform.localPosition = new Vector3(tx, ParkPadHeight + trunkHeight * 0.5f, tz);
+            trunk.transform.localScale = new Vector3(trunkDiameter, trunkHeight * 0.5f, trunkDiameter);
+            RemoveCollider(trunk);
+            ConfigureRenderer(trunk, trunkMat, ShadowCastingMode.On, true);
+
+            var crown = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            crown.name = "TreeCrown_" + (i + 1);
+            crown.transform.SetParent(parkRoot.transform, false);
+            crown.transform.localPosition = new Vector3(tx, ParkPadHeight + trunkHeight + crownDiameter * 0.36f, tz);
+            crown.transform.localScale = new Vector3(crownDiameter, crownDiameter * 0.85f, crownDiameter);
+            RemoveCollider(crown);
+            ConfigureRenderer(crown, (i % 2 == 0) ? crownMatA : crownMatB, ShadowCastingMode.On, true);
+        }
+
+        buildingObjects[data.id] = parkRoot;
+    }
+
+    void BuildMassingVisual(SocietyBuildingData data)
+    {
+        int floors = Mathf.Clamp(data.floors, MinBuildingFloors, MaxBuildingFloors);
+        float floorH = Mathf.Clamp(data.floorHeight, 2.0f, 6.0f);
+        float totalHeight = floors * floorH;
+
+        // Root holds the single Layer 2 (Ignore Raycast) BoxCollider named data.label
+        var root = new GameObject(data.label);
+        root.layer = ObstructionLayer;
+        root.transform.SetParent(buildingsRoot, false);
+        root.transform.localPosition = new Vector3(data.offsetXZ.x, 0f, data.offsetXZ.y);
+        root.transform.localRotation = Quaternion.Euler(0f, data.rotationY, 0f);
+
+        var box = root.AddComponent<BoxCollider>();
+        box.center = new Vector3(0f, totalHeight * 0.5f, 0f);
+        box.size = new Vector3(data.width, totalHeight, data.depth);
+
+        // Architectural clay massing body (no collider on child)
+        var body = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        body.name = "MassingBody";
+        body.transform.SetParent(root.transform, false);
+        body.transform.localPosition = new Vector3(0f, totalHeight * 0.5f, 0f);
+        body.transform.localScale = new Vector3(data.width, totalHeight, data.depth);
+        RemoveCollider(body);
+        ConfigureRenderer(body, GetSharedMaterial(data.color, 0.14f), ShadowCastingMode.On, true);
+
+        // Subtle horizontal floor-line bands combined into one lightweight mesh
+        if (floors >= 2)
+        {
+            Mesh bandMesh = BuildFloorBandsMesh(data.width, data.depth, floors, floorH);
+            if (bandMesh != null)
+            {
+                var bandsGo = new GameObject("FloorBands");
+                bandsGo.transform.SetParent(root.transform, false);
+                bandsGo.transform.localPosition = Vector3.zero;
+                bandsGo.transform.localRotation = Quaternion.identity;
+
+                var mf = bandsGo.AddComponent<MeshFilter>();
+                mf.sharedMesh = bandMesh;
+
+                var mr = bandsGo.AddComponent<MeshRenderer>();
+                mr.sharedMaterial = GetSharedMaterial(FloorBandColor, 0.10f);
+                mr.shadowCastingMode = ShadowCastingMode.Off;
+                mr.receiveShadows = true;
+
+                buildingBandMeshes[data.id] = bandMesh;
+            }
+        }
+
+        buildingObjects[data.id] = root;
+    }
+
+    static Mesh BuildFloorBandsMesh(float width, float depth, int floors, float floorHeight)
+    {
+        // Thin protruding horizontal bands at each floor slab edge (1..floors)
+        int bandCount = floors;
+        float halfW = width * 0.5f + 0.04f;
+        float halfD = depth * 0.5f + 0.04f;
+        float bandHalfH = 0.055f;
+
+        // 4 side quads per band = 16 verts, 24 indices per band
+        var vertices = new Vector3[bandCount * 16];
+        var normals = new Vector3[bandCount * 16];
+        var triangles = new int[bandCount * 24];
+
+        int v = 0;
+        int t = 0;
+        for (int f = 1; f <= bandCount; f++)
+        {
+            float yCenter = f * floorHeight;
+            float y0 = yCenter - bandHalfH;
+            float y1 = yCenter + bandHalfH;
+
+            // +Z face
+            AddQuad(vertices, normals, triangles, ref v, ref t,
+                new Vector3(-halfW, y0, halfD), new Vector3(halfW, y0, halfD),
+                new Vector3(halfW, y1, halfD), new Vector3(-halfW, y1, halfD),
+                Vector3.forward);
+            // -Z face
+            AddQuad(vertices, normals, triangles, ref v, ref t,
+                new Vector3(halfW, y0, -halfD), new Vector3(-halfW, y0, -halfD),
+                new Vector3(-halfW, y1, -halfD), new Vector3(halfW, y1, -halfD),
+                Vector3.back);
+            // +X face
+            AddQuad(vertices, normals, triangles, ref v, ref t,
+                new Vector3(halfW, y0, halfD), new Vector3(halfW, y0, -halfD),
+                new Vector3(halfW, y1, -halfD), new Vector3(halfW, y1, halfD),
+                Vector3.right);
+            // -X face
+            AddQuad(vertices, normals, triangles, ref v, ref t,
+                new Vector3(-halfW, y0, -halfD), new Vector3(-halfW, y0, halfD),
+                new Vector3(-halfW, y1, halfD), new Vector3(-halfW, y1, -halfD),
+                Vector3.left);
+        }
+
+        var mesh = new Mesh { name = "SocietyFloorBands" };
+        if (vertices.Length > 65000)
+        {
+            mesh.indexFormat = IndexFormat.UInt32;
+        }
+        mesh.vertices = vertices;
+        mesh.normals = normals;
+        mesh.triangles = triangles;
+        mesh.RecalculateBounds();
+        return mesh;
+    }
+
+    static void AddQuad(
+        Vector3[] verts,
+        Vector3[] norms,
+        int[] tris,
+        ref int v,
+        ref int t,
+        Vector3 p0,
+        Vector3 p1,
+        Vector3 p2,
+        Vector3 p3,
+        Vector3 normal)
+    {
+        int start = v;
+        verts[v] = p0; norms[v] = normal; v++;
+        verts[v] = p1; norms[v] = normal; v++;
+        verts[v] = p2; norms[v] = normal; v++;
+        verts[v] = p3; norms[v] = normal; v++;
+
+        tris[t++] = start;
+        tris[t++] = start + 1;
+        tris[t++] = start + 2;
+        tris[t++] = start;
+        tris[t++] = start + 2;
+        tris[t++] = start + 3;
+    }
+
+    void DestroyBuildingVisual(string id)
+    {
+        if (buildingObjects.TryGetValue(id, out GameObject go))
+        {
+            SafeDestroy(go);
+            buildingObjects.Remove(id);
+        }
+
+        if (buildingBandMeshes.TryGetValue(id, out Mesh mesh))
+        {
+            SafeDestroy(mesh);
+            buildingBandMeshes.Remove(id);
+        }
+    }
+
+    void DestroyAllBuildingVisuals()
+    {
+        foreach (var kv in buildingObjects)
+        {
+            SafeDestroy(kv.Value);
+        }
+        buildingObjects.Clear();
+
+        foreach (var kv in buildingBandMeshes)
+        {
+            SafeDestroy(kv.Value);
+        }
+        buildingBandMeshes.Clear();
+    }
+
+    Material GetSharedMaterial(Color color, float smoothness)
+    {
+        Color32 c32 = color;
+        int smoothByte = Mathf.Clamp(Mathf.RoundToInt(smoothness * 255f), 0, 255);
+        long key = ((long)c32.r << 32) | ((long)c32.g << 24) | ((long)c32.b << 16) | ((long)c32.a << 8) | (long)smoothByte;
+
+        if (materialCache.TryGetValue(key, out Material cached) && cached != null)
+        {
+            return cached;
+        }
+
+        Shader shader = Shader.Find("Universal Render Pipeline/Lit");
+        if (shader == null) shader = Shader.Find("Standard");
+
+        var mat = new Material(shader)
+        {
+            enableInstancing = true
+        };
+        if (mat.HasProperty(BaseColorId)) mat.SetColor(BaseColorId, color);
+        mat.color = color;
+        if (mat.HasProperty(SmoothnessId)) mat.SetFloat(SmoothnessId, smoothness);
+        if (mat.HasProperty(MetallicId)) mat.SetFloat(MetallicId, 0f);
+
+        materialCache[key] = mat;
+        return mat;
+    }
+
+    static void ConfigureRenderer(GameObject go, Material mat, ShadowCastingMode shadowMode, bool receiveShadows)
+    {
+        var r = go.GetComponent<Renderer>();
+        if (r == null) return;
+        r.sharedMaterial = mat;
+        r.shadowCastingMode = shadowMode;
+        r.receiveShadows = receiveShadows;
+    }
+
+    static void RemoveCollider(GameObject go)
+    {
+        var col = go.GetComponent<Collider>();
+        if (col != null) SafeDestroy(col);
+    }
+
+    static void SafeDestroy(UnityEngine.Object obj)
+    {
+        if (obj == null) return;
+        if (Application.isPlaying)
+        {
+            Destroy(obj);
+        }
+        else
+        {
+            DestroyImmediate(obj);
+        }
+    }
+
+    int FindBuildingIndex(string id)
+    {
+        for (int i = 0; i < buildings.Count; i++)
+        {
+            if (string.Equals(buildings[i].id, id, StringComparison.Ordinal))
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    static string NormalizePresetName(string presetName)
+    {
+        if (string.IsNullOrWhiteSpace(presetName)) return "ClearPlot";
+        string trimmed = presetName.Trim();
+        for (int i = 0; i < PresetNames.Length; i++)
+        {
+            if (string.Equals(PresetNames[i], trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return PresetNames[i];
+            }
+        }
+        return "ClearPlot";
+    }
+
+    static bool IsParkKind(string kind)
+    {
+        return string.Equals(kind, "Park", StringComparison.OrdinalIgnoreCase);
+    }
+
+    static SocietyBuildingData SanitizeBuilding(SocietyBuildingData src)
+    {
+        string kind = string.IsNullOrWhiteSpace(src.kind) ? "Tower" : src.kind.Trim();
+        if (IsParkKind(kind)) kind = "Park";
+        else if (string.Equals(kind, "Clubhouse", StringComparison.OrdinalIgnoreCase)) kind = "Clubhouse";
+        else kind = "Tower";
+
+        float ox = float.IsFinite(src.offsetXZ.x) ? src.offsetXZ.x : 0f;
+        float oz = float.IsFinite(src.offsetXZ.y) ? src.offsetXZ.y : 0f;
+        float w = float.IsFinite(src.width) ? Mathf.Clamp(src.width, 2f, 200f) : 20f;
+        float d = float.IsFinite(src.depth) ? Mathf.Clamp(src.depth, 2f, 200f) : 16f;
+        float fh = float.IsFinite(src.floorHeight) ? Mathf.Clamp(src.floorHeight, 2.0f, 6.0f) : 3.0f;
+        float rot = float.IsFinite(src.rotationY) ? Mathf.Repeat(src.rotationY, 360f) : 0f;
+        int floors = IsParkKind(kind) ? 0 : Mathf.Clamp(src.floors, MinBuildingFloors, MaxBuildingFloors);
+
+        Color col = src.color;
+        if (!float.IsFinite(col.r) || !float.IsFinite(col.g) || !float.IsFinite(col.b) || col.a <= 0.01f)
+        {
+            col = IsParkKind(kind) ? ParkLawnColor : new Color(0.86f, 0.83f, 0.78f);
+        }
+        else
+        {
+            col.a = 1f;
+        }
+
+        return new SocietyBuildingData
+        {
+            id = string.IsNullOrWhiteSpace(src.id) ? Guid.NewGuid().ToString("N") : src.id.Trim(),
+            label = string.IsNullOrWhiteSpace(src.label) ? kind : src.label.Trim(),
+            kind = kind,
+            offsetXZ = new Vector2(ox, oz),
+            width = w,
+            depth = d,
+            floors = floors,
+            floorHeight = fh,
+            rotationY = rot,
+            color = col
+        };
+    }
+
+    static SocietyBuildingData CloneBuilding(SocietyBuildingData src)
+    {
+        return new SocietyBuildingData
+        {
+            id = src.id,
+            label = src.label,
+            kind = src.kind,
+            offsetXZ = src.offsetXZ,
+            width = src.width,
+            depth = src.depth,
+            floors = src.floors,
+            floorHeight = src.floorHeight,
+            rotationY = src.rotationY,
+            color = src.color
+        };
+    }
+
+    static uint HashString(string s)
+    {
+        uint hash = 2166136261u;
+        if (!string.IsNullOrEmpty(s))
+        {
+            for (int i = 0; i < s.Length; i++)
+            {
+                hash ^= s[i];
+                hash *= 16777619u;
+            }
+        }
+        return hash == 0u ? 1u : hash;
+    }
+
+    static float NextFloat01(ref uint state)
+    {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        return (state & 0x00FFFFFFu) / 16777216f;
+    }
+
+    static Color Hex(byte r, byte g, byte b)
+    {
+        return new Color(r / 255f, g / 255f, b / 255f, 1f);
+    }
+}
+
+```
+
+---
+
+## 9. Assets/Scripts/SunlightAuditUtility.cs
+```csharp
+using System.Collections.Generic;
+using UnityEngine;
+
+/// <summary>
+/// Result of a daily direct-sunlight and obstruction audit for the active floor.
+/// </summary>
+public class SunlightAuditResult
+{
+    public float totalDirectSunHours;
+    public float unobstructedPossibleHours;
+    public string primaryBlockerName = "None";
+    public string primaryBlockedRange = "";
+    public string summaryText = "";
+    public int samplePointCount;
+}
+
+/// <summary>
+/// Pure static raycast utility that sweeps SolarMath across the day (06:00–18:30)
+/// from exterior openings and balconies on the active floor against Layer 2 (Ignore Raycast)
+/// shadow-obstruction colliders from TowerStacker and SocietyLayoutController.
+/// </summary>
+public static class SunlightAuditUtility
+{
+    /// <summary>
+    /// Layer 2 ("Ignore Raycast") holds TowerStacker upper-floor overhang and SocietyLayoutController massing colliders.
+    /// </summary>
+    public const int ObstructionLayerMask = 1 << 2;
+
+    const float SweepStartHour = 6.0f;
+    const float SweepEndHour = 18.5f;
+    const float MinSolarElevationDeg = 5.0f;
+    const float MinFacadeDot = 0.05f;
+    const float RayOriginOffsetMeters = 0.25f;
+    const float MaxRayDistanceMeters = 400.0f;
+
+    struct BlockerStats
+    {
+        public int count;
+        public float minHour;
+        public float maxHour;
+    }
+
+    /// <summary>
+    /// Collects exterior sample points and outward facade normals for the active floor.
+    /// Falls back to default room front window (+Z) and back door (-Z) when no custom openings/balconies exist.
+    /// </summary>
+    public static List<(Vector3 pos, Vector3 outwardNormal)> CollectSamplePoints(
+        FloorPlanEditor.Plan activePlan,
+        float fallbackW = 8f,
+        float fallbackD = 6f)
+    {
+        var points = new List<(Vector3 pos, Vector3 outwardNormal)>();
+
+        if (activePlan != null && activePlan.walls != null && activePlan.walls.Count > 0)
+        {
+            for (int i = 0; i < activePlan.walls.Count; i++)
+            {
+                var wall = activePlan.walls[i];
+                if (wall == null || wall.openings == null || wall.openings.Count == 0)
+                    continue;
+
+                Vector2 delta = wall.b - wall.a;
+                float length = delta.magnitude;
+                if (length < 0.05f)
+                    continue;
+
+                Vector2 wallDir = delta / length;
+                Vector2 perp = new Vector2(-wallDir.y, wallDir.x);
+
+                for (int j = 0; j < wall.openings.Count; j++)
+                {
+                    var o = wall.openings[j];
+                    if (o == null) continue;
+
+                    Vector2 mid2D = wall.a + wallDir * o.center;
+                    Vector2 outward2D = Vector2.Dot(perp, mid2D) >= 0f ? perp : -perp;
+
+                    Vector3 pos = new Vector3(mid2D.x, o.sill + o.height * 0.5f, mid2D.y);
+                    Vector3 outward = new Vector3(outward2D.x, 0f, outward2D.y).normalized;
+                    points.Add((pos, outward));
+                }
+            }
+
+            if (activePlan.balconies != null)
+            {
+                for (int i = 0; i < activePlan.balconies.Count; i++)
+                {
+                    var b = activePlan.balconies[i];
+                    if (b == null || string.IsNullOrEmpty(b.hostWallId))
+                        continue;
+
+                    FloorPlanEditor.Wall host = null;
+                    for (int w = 0; w < activePlan.walls.Count; w++)
+                    {
+                        if (activePlan.walls[w] != null && activePlan.walls[w].id == b.hostWallId)
+                        {
+                            host = activePlan.walls[w];
+                            break;
+                        }
+                    }
+
+                    if (host == null) continue;
+
+                    Vector2 hostDelta = host.b - host.a;
+                    if (hostDelta.sqrMagnitude < 1e-4f) continue;
+
+                    Vector2 wallDir = hostDelta.normalized;
+                    float outwardSign = b.outwardSign >= 0 ? 1f : -1f;
+                    Vector2 wallNormal = new Vector2(-wallDir.y, wallDir.x) * outwardSign;
+
+                    Vector2 attachPt = host.a + wallDir * b.offsetAlongWall;
+                    Vector2 balconyCenter = attachPt + wallDir * (b.width * 0.5f) + wallNormal * (b.depth * 0.5f);
+
+                    Vector3 pos = new Vector3(balconyCenter.x, b.elevation + 1.0f, balconyCenter.y);
+                    Vector3 outward = new Vector3(wallNormal.x, 0f, wallNormal.y).normalized;
+                    points.Add((pos, outward));
+                }
+            }
+        }
+
+        if (points.Count == 0)
+        {
+            float halfD = Mathf.Max(0.5f, (float.IsFinite(fallbackD) ? fallbackD : 6f) * 0.5f);
+            points.Add((new Vector3(0f, 1.6f, halfD + 0.05f), Vector3.forward));
+            points.Add((new Vector3(0f, 1.05f, -halfD - 0.05f), Vector3.back));
+        }
+
+        return points;
+    }
+
+    /// <summary>
+    /// Evaluates total direct sunlight hours and primary shadow obstruction for the active floor
+    /// without mutating scene lighting or transforms.
+    /// </summary>
+    public static SunlightAuditResult EvaluateActiveFloorSunlight(
+        SunlightController sun,
+        FloorPlanEditor.Plan activePlan = null,
+        float fallbackW = 8f,
+        float fallbackD = 6f,
+        int activeFloorIndex = 0,
+        int totalFloors = 1,
+        float stepMinutes = 30f)
+    {
+        totalFloors = Mathf.Max(1, totalFloors);
+        activeFloorIndex = Mathf.Clamp(activeFloorIndex, 0, totalFloors - 1);
+        stepMinutes = Mathf.Clamp(float.IsFinite(stepMinutes) ? stepMinutes : 30f, 5f, 120f);
+        float stepHours = stepMinutes / 60f;
+
+        var samples = CollectSamplePoints(activePlan, fallbackW, fallbackD);
+        var result = new SunlightAuditResult
+        {
+            samplePointCount = samples.Count
+        };
+
+        // Ensure recently shifted tower/society colliders are reflected in same-frame physics queries.
+        Physics.SyncTransforms();
+
+        float lat = 18.5204f;
+        float lon = 73.8567f;
+        float tz = 5.5f;
+        int doy = 172;
+        float northOffset = 0f;
+
+        if (sun != null)
+        {
+            var state = sun.ExportState();
+            if (state != null)
+            {
+                lat = state.latitude;
+                lon = state.longitude;
+                tz = state.timezoneOffsetHours;
+                doy = state.dayOfYear;
+                northOffset = state.northOffsetDegrees;
+            }
+        }
+
+        var blockers = new Dictionary<string, BlockerStats>();
+
+        for (float hour = SweepStartHour; hour <= SweepEndHour + 1e-4f; hour += stepHours)
+        {
+            var solar = SolarMath.Calculate(lat, lon, tz, doy, hour, northOffset);
+            if (solar.elevationDeg <= MinSolarElevationDeg)
+                continue;
+
+            Vector3 sunDir = solar.sunDirection;
+            bool anySunFacing = false;
+            bool anyClear = false;
+            string slotBlocker = null;
+
+            for (int i = 0; i < samples.Count; i++)
+            {
+                var sample = samples[i];
+                if (Vector3.Dot(sample.outwardNormal, sunDir) <= MinFacadeDot)
+                    continue;
+
+                anySunFacing = true;
+                Vector3 origin = sample.pos + sample.outwardNormal * RayOriginOffsetMeters;
+
+                if (Physics.Raycast(origin, sunDir, out RaycastHit hit, MaxRayDistanceMeters, ObstructionLayerMask, QueryTriggerInteraction.Ignore))
+                {
+                    if (slotBlocker == null)
+                    {
+                        slotBlocker = (hit.collider != null && !string.IsNullOrEmpty(hit.collider.gameObject.name))
+                            ? hit.collider.gameObject.name
+                            : "Obstruction";
+                    }
+                }
+                else
+                {
+                    anyClear = true;
+                    break;
+                }
+            }
+
+            if (!anySunFacing)
+                continue;
+
+            result.unobstructedPossibleHours += stepHours;
+
+            if (anyClear)
+            {
+                result.totalDirectSunHours += stepHours;
+            }
+            else if (!string.IsNullOrEmpty(slotBlocker))
+            {
+                if (blockers.TryGetValue(slotBlocker, out var stats))
+                {
+                    stats.count++;
+                    if (hour < stats.minHour) stats.minHour = hour;
+                    if (hour > stats.maxHour) stats.maxHour = hour;
+                    blockers[slotBlocker] = stats;
+                }
+                else
+                {
+                    blockers[slotBlocker] = new BlockerStats
+                    {
+                        count = 1,
+                        minHour = hour,
+                        maxHour = hour
+                    };
+                }
+            }
+        }
+
+        string primaryName = null;
+        BlockerStats primaryStats = default;
+
+        foreach (var kvp in blockers)
+        {
+            if (primaryName == null
+                || kvp.Value.count > primaryStats.count
+                || (kvp.Value.count == primaryStats.count && kvp.Value.minHour < primaryStats.minHour))
+            {
+                primaryName = kvp.Key;
+                primaryStats = kvp.Value;
+            }
+        }
+
+        if (primaryName != null)
+        {
+            string startStr = FormatHours(primaryStats.minHour);
+            string endStr = FormatHours(primaryStats.maxHour + stepHours);
+            result.primaryBlockerName = primaryName;
+            result.primaryBlockedRange = $"{startStr}\u2013{endStr}";
+            result.summaryText = $"Floor {activeFloorIndex + 1}/{totalFloors} \u00B7 {result.totalDirectSunHours:F1} hrs direct sun (Blocked by {result.primaryBlockerName}: {result.primaryBlockedRange})";
+        }
+        else
+        {
+            result.primaryBlockerName = "None";
+            result.primaryBlockedRange = "";
+            result.summaryText = $"Floor {activeFloorIndex + 1}/{totalFloors} \u00B7 {result.totalDirectSunHours:F1} hrs direct sun (Unobstructed)";
+        }
+
+        return result;
+    }
+
+    static string FormatHours(float hours)
+    {
+        int totalMinutes = Mathf.RoundToInt(Mathf.Clamp(hours, 0f, 24f) * 60f);
+        int h = totalMinutes / 60;
+        int m = totalMinutes % 60;
+        return $"{h:00}:{m:00}";
+    }
+}
+
+```
+
+---
+
+## 10. Assets/Scripts/EditorUIManager.cs
 ```csharp
 using System;
 using System.Collections.Generic;
@@ -4360,7 +6653,16 @@ public class EditorUIManager : MonoBehaviour
     bool sunHudCollapsed;
     bool sunSliderDragging;
 
+    // Minimal temporary Phase 3 Tower & Society Dev HUD (no uGUI redesign)
+    public bool showTowerDevHud = true;
+    bool towerHudCollapsed;
+    bool towerSliderDragging;
+    string cachedSunlightSummary = "Sunlight audit pending...";
+    string lastAuditKey = "";
+    bool sunlightAuditDirty = true;
+
     public Rect SunDevHudRect => IsSunDevHudVisible() ? GetSunDevHudRect() : Rect.zero;
+    public Rect TowerDevHudRect => IsTowerDevHudVisible() ? GetTowerDevHudRect() : Rect.zero;
 
     void Awake()
     {
@@ -4376,6 +6678,11 @@ public class EditorUIManager : MonoBehaviour
         if (app != null)
         {
             app.OnCameraModeChanged += OnCameraModeChanged;
+            app.OnArchitectureRebuilt += MarkSunlightAuditDirty;
+            var ts = app.GetTowerStacker();
+            if (ts != null) ts.OnTowerChanged += OnTowerOrSocietyChanged;
+            var soc = app.GetSocietyController();
+            if (soc != null) soc.OnSocietyChanged += MarkSunlightAuditDirty;
             OnCameraModeChanged(app.CurrentCameraMode);
         }
     }
@@ -5495,9 +7802,27 @@ public class EditorUIManager : MonoBehaviour
 
     void OnDestroy()
     {
-        if (app != null) app.OnCameraModeChanged -= OnCameraModeChanged;
+        if (app != null)
+        {
+            app.OnCameraModeChanged -= OnCameraModeChanged;
+            app.OnArchitectureRebuilt -= MarkSunlightAuditDirty;
+            var ts = app.GetTowerStacker();
+            if (ts != null) ts.OnTowerChanged -= OnTowerOrSocietyChanged;
+            var soc = app.GetSocietyController();
+            if (soc != null) soc.OnSocietyChanged -= MarkSunlightAuditDirty;
+        }
         CloseCatalogTray();
         if (previewStageRoot != null) Destroy(previewStageRoot);
+    }
+
+    void OnTowerOrSocietyChanged(int totalFloors, int activeFloorIndex)
+    {
+        sunlightAuditDirty = true;
+    }
+
+    void MarkSunlightAuditDirty()
+    {
+        sunlightAuditDirty = true;
     }
     #endregion
 
@@ -5585,12 +7910,13 @@ public class EditorUIManager : MonoBehaviour
     void OnCameraModeChanged(InteriorPrototype.CameraMode mode)
     {
         bool wt = mode == InteriorPrototype.CameraMode.Walkthrough;
-        if (wt) CloseCatalogTray();
+        bool overview = mode == InteriorPrototype.CameraMode.TowerOverview;
+        if (wt || overview) CloseCatalogTray();
         if (topBar != null) topBar.gameObject.SetActive(!wt);
         if (modeSidebar != null) modeSidebar.gameObject.SetActive(!wt);
         if (modeContent != null) modeContent.gameObject.SetActive(!wt);
         if (bottomHelpBar != null) bottomHelpBar.gameObject.SetActive(!wt);
-        if (inspectorPanel != null && wt) inspectorPanel.gameObject.SetActive(false);
+        if (inspectorPanel != null && (wt || overview)) inspectorPanel.gameObject.SetActive(false);
         if (walkthroughHudBar != null) walkthroughHudBar.gameObject.SetActive(wt);
     }
 
@@ -5812,6 +8138,31 @@ public class EditorUIManager : MonoBehaviour
             var mode = app.CycleCeilingRenderMode();
             ShowToast("Ceiling: " + mode);
         }
+        else if (Input.GetKeyDown(KeyCode.O))
+        {
+            app.ToggleTowerOverview();
+            ShowToast(app.IsTowerOverviewActive ? "Tower Overview" : "Orbit View");
+        }
+        else if (Input.GetKeyDown(KeyCode.PageUp))
+        {
+            var ts = app.GetTowerStacker();
+            if (ts != null && ts.ActiveFloorIndex < ts.TotalFloors - 1)
+            {
+                ts.SetActiveFloor(ts.ActiveFloorIndex + 1);
+                app.CommitProjectState();
+                ShowToast(string.Format("Floor {0} / {1}", ts.ActiveFloorIndex + 1, ts.TotalFloors));
+            }
+        }
+        else if (Input.GetKeyDown(KeyCode.PageDown))
+        {
+            var ts = app.GetTowerStacker();
+            if (ts != null && ts.ActiveFloorIndex > 0)
+            {
+                ts.SetActiveFloor(ts.ActiveFloorIndex - 1);
+                app.CommitProjectState();
+                ShowToast(string.Format("Floor {0} / {1}", ts.ActiveFloorIndex + 1, ts.TotalFloors));
+            }
+        }
     }
 
     static string FormatDayOfYear(int dayOfYear)
@@ -5849,20 +8200,81 @@ public class EditorUIManager : MonoBehaviour
         return new Rect(Screen.width - w - 12f, Screen.height - h - 44f, w, h);
     }
 
+    bool IsTowerDevHudVisible()
+    {
+        if (!showTowerDevHud || app == null || app.planEditing) return false;
+        if (app.IsWalkthroughActive)
+        {
+            var wt = app.GetWalkthroughController();
+            if (wt != null && wt.IsCursorLocked) return false;
+        }
+        return app.GetTowerStacker() != null;
+    }
+
+    Rect GetTowerDevHudRect()
+    {
+        float bottomY = IsSunDevHudVisible() ? (GetSunDevHudRect().y - 8f) : (Screen.height - 44f);
+        if (towerHudCollapsed)
+            return new Rect(Screen.width - 116f, bottomY - 24f, 104f, 24f);
+        const float w = 470f;
+        const float h = 122f;
+        return new Rect(Screen.width - w - 12f, bottomY - h, w, h);
+    }
+
     public bool IsPointerOverSunDevHud(Vector2 inputMousePosition)
     {
-        if (!IsSunDevHudVisible()) return false;
+        bool sunVis = IsSunDevHudVisible();
+        bool towerVis = IsTowerDevHudVisible();
+        if (!sunVis && !towerVis) return false;
         if (GUIUtility.hotControl != 0) return true;
         Vector2 guiPos = new Vector2(inputMousePosition.x, Screen.height - inputMousePosition.y);
-        return GetSunDevHudRect().Contains(guiPos);
+        if (sunVis && GetSunDevHudRect().Contains(guiPos)) return true;
+        if (towerVis && GetTowerDevHudRect().Contains(guiPos)) return true;
+        return false;
+    }
+
+    void RefreshCachedSunlightAuditIfNeeded(SunlightController sun, TowerStacker ts, SocietyLayoutController soc)
+    {
+        if (sun == null || ts == null) return;
+        string preset = soc != null ? soc.ActivePreset : "ClearPlot";
+        string key = string.Format("{0}|{1}|{2:F2}|{3}|{4}|{5}|{6:F1}",
+            ts.TotalFloors, ts.ActiveFloorIndex, ts.FloorToFloorHeight,
+            preset, sun.DayOfYear, sun.CityPreset, sun.NorthOffsetDegrees);
+        if (!sunlightAuditDirty && key == lastAuditKey) return;
+
+        lastAuditKey = key;
+        sunlightAuditDirty = false;
+        var audit = SunlightAuditUtility.EvaluateActiveFloorSunlight(
+            sun,
+            app.GetActivePlan(),
+            app.GetRoomWidth(),
+            app.GetRoomDepth(),
+            ts.ActiveFloorIndex,
+            ts.TotalFloors);
+        cachedSunlightSummary = audit != null && !string.IsNullOrEmpty(audit.summaryText)
+            ? audit.summaryText
+            : "Sunlight audit unavailable";
     }
 
     void OnGUI()
     {
-        if (!IsSunDevHudVisible()) return;
-        var sun = app.GetComponent<SunlightController>();
-        if (sun == null) return;
+        bool sunVis = IsSunDevHudVisible();
+        bool towerVis = IsTowerDevHudVisible();
+        if (!sunVis && !towerVis) return;
 
+        var sun = app.GetComponent<SunlightController>();
+        if (sunVis && sun != null)
+        {
+            DrawSunDevHud(sun);
+        }
+        if (towerVis)
+        {
+            DrawTowerSocietyDevHud(sun);
+        }
+    }
+
+    void DrawSunDevHud(SunlightController sun)
+    {
         Rect area = GetSunDevHudRect();
 
         if (sunHudCollapsed)
@@ -5912,13 +8324,83 @@ public class EditorUIManager : MonoBehaviour
 
         GUILayout.EndArea();
     }
+
+    void DrawTowerSocietyDevHud(SunlightController sun)
+    {
+        var ts = app.GetTowerStacker();
+        if (ts == null) return;
+        var soc = app.GetSocietyController();
+
+        Rect area = GetTowerDevHudRect();
+        if (towerHudCollapsed)
+        {
+            if (GUI.Button(area, "+ Tower"))
+            {
+                towerHudCollapsed = false;
+            }
+            return;
+        }
+
+        RefreshCachedSunlightAuditIfNeeded(sun, ts, soc);
+
+        GUILayout.BeginArea(area, GUI.skin.box);
+
+        GUILayout.BeginHorizontal();
+        GUILayout.Label(string.Format("Tower & Society | Floor {0}/{1}", ts.ActiveFloorIndex + 1, ts.TotalFloors));
+        if (GUILayout.Button("1", GUILayout.Width(28f))) { ts.SetTotalFloors(1); app.CommitProjectState(); }
+        if (GUILayout.Button("10", GUILayout.Width(30f))) { ts.SetTotalFloors(10); app.CommitProjectState(); }
+        if (GUILayout.Button("25", GUILayout.Width(30f))) { ts.SetTotalFloors(25); app.CommitProjectState(); }
+        if (GUILayout.Button("40", GUILayout.Width(30f))) { ts.SetTotalFloors(40); app.CommitProjectState(); }
+        if (GUILayout.Button("-", GUILayout.Width(22f))) towerHudCollapsed = true;
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("Floors", GUILayout.Width(42f));
+        int newTotal = Mathf.RoundToInt(GUILayout.HorizontalSlider(ts.TotalFloors, TowerStacker.MinFloors, TowerStacker.MaxFloors, GUILayout.Width(135f)));
+        if (newTotal != ts.TotalFloors)
+        {
+            ts.SetTotalFloors(newTotal);
+            towerSliderDragging = true;
+        }
+        GUILayout.Label("Active", GUILayout.Width(42f));
+        int curFloor1 = ts.ActiveFloorIndex + 1;
+        int newFloor1 = Mathf.RoundToInt(GUILayout.HorizontalSlider(curFloor1, 1, Mathf.Max(1, ts.TotalFloors)));
+        if (newFloor1 != curFloor1)
+        {
+            ts.SetActiveFloor(newFloor1 - 1);
+            towerSliderDragging = true;
+        }
+        if (towerSliderDragging && Event.current.type == EventType.MouseUp)
+        {
+            towerSliderDragging = false;
+            app.CommitProjectState();
+        }
+        GUILayout.EndHorizontal();
+
+        GUILayout.BeginHorizontal();
+        string presetLabel = soc != null ? soc.ActivePreset : "ClearPlot";
+        if (GUILayout.Button("Society: " + presetLabel) && soc != null)
+        {
+            soc.CycleSocietyPreset();
+            app.CommitProjectState();
+        }
+        if (GUILayout.Button(app.IsTowerOverviewActive ? "Exit Tower View (O)" : "Tower View (O)", GUILayout.Width(145f)))
+        {
+            app.ToggleTowerOverview();
+        }
+        GUILayout.EndHorizontal();
+
+        GUILayout.Label(cachedSunlightSummary);
+
+        GUILayout.EndArea();
+    }
 }
 
 ```
 
 ---
 
-## 8. Assets/Scripts/FloorPlanEditor.cs
+## 11. Assets/Scripts/FloorPlanEditor.cs
 ```csharp
 using System;
 using System.Collections.Generic;
@@ -7635,7 +10117,7 @@ public class FloorPlanEditor : MonoBehaviour
 
 ---
 
-## 9. Assets/Editor/SetupPrototypeScene.cs
+## 12. Assets/Editor/SetupPrototypeScene.cs
 ```csharp
 using UnityEditor;
 using UnityEditor.SceneManagement;
@@ -7705,7 +10187,7 @@ public static class SetupPrototypeScene
 
 ---
 
-## 10. Assets/Editor/Phase1VerifyTools.cs
+## 13. Assets/Editor/Phase1VerifyTools.cs
 ```csharp
 using System;
 using System.Collections.Generic;
@@ -8096,7 +10578,7 @@ public static class Phase1VerifyTools
 
 ---
 
-## 11. Assets/Editor/Phase2VerifyTools.cs
+## 14. Assets/Editor/Phase2VerifyTools.cs
 ```csharp
 using System;
 using System.Collections.Generic;
@@ -8996,6 +11478,734 @@ public static class Phase2VerifyTools
         if (lc == null) { error = "LightingAtmosphereController not found in scene."; return false; }
         error = null;
         return true;
+    }
+}
+
+```
+
+---
+
+## 15. Assets/Editor/Phase3VerifyTools.cs
+```csharp
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Reflection;
+using System.Text;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
+using Debug = UnityEngine.Debug;
+
+public static class Phase3VerifyTools
+{
+    public const string DefaultCity = "Pune";
+    public const int SummerSolsticeDay = 172; // Jun 21
+
+    [MenuItem("Tools/Phase 3/Verify 40-Floor Tower & Society")]
+    public static void Verify40FloorTowerAndSociety()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("=== Phase 3 Verification ===");
+
+        if (!Application.isPlaying)
+        {
+            sb.AppendLine("Enter Play Mode to run live Phase 3 Tower, Society, Sunlight Audit, Walkthrough, TowerOverview, and Persistence checks.");
+            Debug.Log(sb.ToString());
+            return;
+        }
+
+        sb.AppendLine(RunAllPlayModeChecks());
+        Debug.Log(sb.ToString());
+    }
+
+    public static string RunAllPlayModeChecks()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine(Run40FloorShellAndSmoothnessCheck());
+        sb.AppendLine(RunUpperFloorShadowsAndRaycastCheck());
+        sb.AppendLine(RunShadowObstructionDeltaCheck());
+        sb.AppendLine(RunHighFloorWalkthroughCheck());
+        sb.AppendLine(RunTowerOverviewToggleCheck());
+        sb.AppendLine(RunSaveLoadAndCompatCheck());
+        return sb.ToString();
+    }
+
+    public static string Run40FloorShellAndSmoothnessCheck()
+    {
+        if (!TryGetRuntime(out var app, out _, out var tower, out var society, out _, out string err))
+            return "FAIL [40FloorShell]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+        int origTotal = tower.TotalFloors;
+        int origActive = tower.ActiveFloorIndex;
+        float origStep = tower.FloorToFloorHeight;
+        string origPreset = society.ActivePreset;
+
+        try
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+
+            int initialItemCount = app.GetAllItems().Count;
+            society.ApplySocietyPreset("HighRiseSociety");
+            tower.SetFloorToFloorHeight(3.0f);
+            tower.SetTotalFloors(40);
+
+            if (tower.TotalFloors != 40)
+                errors.Add($"Expected TotalFloors=40, got {tower.TotalFloors}.");
+            if (tower.StackedFloorCount != 39)
+                errors.Add($"Expected 39 stacked shell floors, got {tower.StackedFloorCount}.");
+            if (tower.ShellVertexCount <= 0)
+                errors.Add($"Combined shell mesh has 0 vertices.");
+            if (tower.ShellSubMeshCount < 1)
+                errors.Add($"Combined shell mesh has {tower.ShellSubMeshCount} submeshes (expected >= 1).");
+
+            // Verify ZERO SurfaceClassifier components on TowerStackRoot or societyGroundRoot
+            if (tower.TowerRoot == null)
+            {
+                errors.Add("TowerStacker.TowerRoot is null.");
+            }
+            else
+            {
+                var towerClassifiers = tower.TowerRoot.GetComponentsInChildren<InteriorPrototype.SurfaceClassifier>(true);
+                if (towerClassifiers.Length > 0)
+                    errors.Add($"Found {towerClassifiers.Length} SurfaceClassifier component(s) under TowerStackRoot (expected 0).");
+            }
+
+            if (society.GroundAnchor == null)
+            {
+                errors.Add("SocietyLayoutController.GroundAnchor is null.");
+            }
+            else
+            {
+                var socClassifiers = society.GroundAnchor.GetComponentsInChildren<InteriorPrototype.SurfaceClassifier>(true);
+                if (socClassifiers.Length > 0)
+                    errors.Add($"Found {socClassifiers.Length} SurfaceClassifier component(s) under societyGroundRoot (expected 0).");
+            }
+
+            // Scrub activeFloorIndex across 0..39 and measure smoothness + invariants
+            var sw = Stopwatch.StartNew();
+            for (int f = 0; f < 40; f++)
+            {
+                tower.SetActiveFloor(f);
+                float expectedGroundY = -f * tower.FloorToFloorHeight - 0.2f;
+                if (Mathf.Abs(tower.GroundElevationY - expectedGroundY) > 0.001f)
+                    errors.Add($"Floor {f + 1}: GroundElevationY={tower.GroundElevationY:F3}, expected {expectedGroundY:F3}.");
+
+                if (society.GroundAnchor != null && Mathf.Abs(society.GroundAnchor.localPosition.y - expectedGroundY) > 0.005f)
+                    errors.Add($"Floor {f + 1}: societyGroundRoot.y={society.GroundAnchor.localPosition.y:F3}, expected {expectedGroundY:F3}.");
+            }
+            sw.Stop();
+
+            // Verify active unit floor remains pinned at Y = 0 and furniture count is NOT duplicated
+            float floorY = FindActiveFloorY();
+            if (!float.IsNaN(floorY) && Mathf.Abs(floorY) > 0.05f)
+                errors.Add($"Active floor drifted from Y=0: got Y={floorY:F3}.");
+
+            int afterItemCount = app.GetAllItems().Count;
+            if (afterItemCount != initialItemCount)
+                errors.Add($"Furniture count changed across 40-floor scrub: {initialItemCount} -> {afterItemCount}.");
+
+            if (errors.Count > 0)
+                return "FAIL [40FloorShell]: " + string.Join("; ", errors);
+
+            return $"PASS [40FloorShell]: 40 floors (39 shells), shellVerts={tower.ShellVertexCount}, subMeshes={tower.ShellSubMeshCount}, 0 SurfaceClassifiers, 0..39 scrub={sw.ElapsedMilliseconds}ms, Y=0 pinned, items={afterItemCount}.";
+        }
+        finally
+        {
+            tower.SetTowerConfig(origTotal, origActive, origStep);
+            society.ApplySocietyPreset(origPreset);
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+    }
+
+    public static string RunUpperFloorShadowsAndRaycastCheck()
+    {
+        if (!TryGetRuntime(out var app, out _, out var tower, out var society, out _, out string err))
+            return "FAIL [ShadowsOnlyRaycast]: " + err;
+
+        var errors = new List<string>();
+        int origTotal = tower.TotalFloors;
+        int origActive = tower.ActiveFloorIndex;
+        float origStep = tower.FloorToFloorHeight;
+        string origPreset = society.ActivePreset;
+
+        try
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+            app.SetTopDownView(false);
+
+            tower.SetTowerConfig(40, 9, 3.0f); // Floor 10 of 40
+            tower.ApplyVisibilityForMode(InteriorPrototype.CameraMode.Orbit);
+            Physics.SyncTransforms();
+
+            if (tower.TowerRoot == null)
+                return "FAIL [ShadowsOnlyRaycast]: TowerRoot is null.";
+
+            int checkedAbove = 0;
+            int checkedBelow = 0;
+            foreach (Transform child in tower.TowerRoot)
+            {
+                if (child.name.StartsWith("Floor_", StringComparison.Ordinal))
+                {
+                    if (!int.TryParse(child.name.Substring(6), out int floorNum)) continue;
+                    int fIdx = floorNum - 1;
+                    var mr = child.GetComponent<MeshRenderer>();
+                    if (mr == null)
+                    {
+                        errors.Add($"{child.name} missing MeshRenderer.");
+                        continue;
+                    }
+
+                    if (fIdx > 9)
+                    {
+                        checkedAbove++;
+                        if (mr.shadowCastingMode != ShadowCastingMode.ShadowsOnly)
+                            errors.Add($"{child.name} (above active) expected ShadowsOnly, got {mr.shadowCastingMode}.");
+                    }
+                    else if (fIdx < 9)
+                    {
+                        checkedBelow++;
+                        if (mr.shadowCastingMode != ShadowCastingMode.On)
+                            errors.Add($"{child.name} (below active) expected On, got {mr.shadowCastingMode}.");
+                    }
+                }
+                else if (child.name == "RoofParapet")
+                {
+                    var mr = child.GetComponent<MeshRenderer>();
+                    if (mr != null && mr.shadowCastingMode != ShadowCastingMode.ShadowsOnly)
+                        errors.Add($"RoofParapet expected ShadowsOnly in Orbit below top floor, got {mr.shadowCastingMode}.");
+                }
+                else if (child.name == "ActiveFloorHighlightRing")
+                {
+                    var mr = child.GetComponent<MeshRenderer>();
+                    if (mr != null && mr.enabled)
+                        errors.Add("ActiveFloorHighlightRing should be OFF in Orbit mode.");
+                }
+            }
+
+            if (checkedAbove != 30)
+                errors.Add($"Expected 30 floors above Floor 10, checked {checkedAbove}.");
+            if (checkedBelow != 9)
+                errors.Add($"Expected 9 floors below Floor 10, checked {checkedBelow}.");
+
+            // Downward raycast from above (Y=50) using DefaultRaycastLayers (which ignores Layer 2)
+            // Must pass unobstructed through upper Floors 11..40 and hit active Floor at Y=0
+            if (Physics.Raycast(new Vector3(0f, 50f, 0f), Vector3.down, out RaycastHit hit, 100f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+            {
+                var sc = hit.collider.GetComponent<InteriorPrototype.SurfaceClassifier>();
+                if (sc == null || sc.category != InteriorPrototype.SurfaceCategory.Floor)
+                {
+                    // If a piece of furniture is at (0,0,0), try an offset inside the room
+                    if (Physics.Raycast(new Vector3(-2.5f, 50f, -1.5f), Vector3.down, out RaycastHit hit2, 100f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+                    {
+                        var sc2 = hit2.collider.GetComponent<InteriorPrototype.SurfaceClassifier>();
+                        if (sc2 == null || sc2.category != InteriorPrototype.SurfaceCategory.Floor)
+                            errors.Add($"Downward raycast hit '{hit2.collider.name}' (cat={sc2?.category}) at y={hit2.point.y:F2}, expected active Floor.");
+                        else if (Mathf.Abs(hit2.point.y) > 0.1f)
+                            errors.Add($"Active floor raycast hit y={hit2.point.y:F2}, expected ~0.");
+                    }
+                    else
+                    {
+                        errors.Add("Downward fallback raycast missed active Floor.");
+                    }
+                }
+                else if (Mathf.Abs(hit.point.y) > 0.1f)
+                {
+                    errors.Add($"Active floor raycast hit y={hit.point.y:F2}, expected ~0.");
+                }
+            }
+            else
+            {
+                errors.Add("Downward raycast from Y=50 missed active Floor completely.");
+            }
+        }
+        finally
+        {
+            tower.SetTowerConfig(origTotal, origActive, origStep);
+            society.ApplySocietyPreset(origPreset);
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [ShadowsOnlyRaycast]: " + string.Join("; ", errors);
+
+        return "PASS [ShadowsOnlyRaycast]: Floor 10/40 Orbit: 30 upper floors ShadowsOnly, 9 lower floors On, HighlightRing OFF, downward raycast hits active Floor at Y=0 unobstructed.";
+    }
+
+    public static string RunShadowObstructionDeltaCheck()
+    {
+        if (!TryGetRuntime(out var app, out var sun, out var tower, out var society, out _, out string err))
+            return "FAIL [SunAuditDelta]: " + err;
+
+        var errors = new List<string>();
+        int origTotal = tower.TotalFloors;
+        int origActive = tower.ActiveFloorIndex;
+        float origStep = tower.FloorToFloorHeight;
+        string origPreset = society.ActivePreset;
+        string origCity = sun.CityPreset;
+        int origDay = sun.DayOfYear;
+        float origTime = sun.TimeOfDayHours;
+        float origNorth = sun.NorthOffsetDegrees;
+
+        try
+        {
+            sun.ToggleAnimation(false);
+            sun.SetCityPreset(DefaultCity);
+            sun.SetDayOfYear(SummerSolsticeDay);
+            sun.SetNorthOffset(0f);
+            sun.SetTimeOfDay(9.0f);
+
+            society.ApplySocietyPreset("HighRiseSociety");
+            tower.SetTowerConfig(40, 2, 3.0f); // Floor 3 (0-based 2)
+            society.SyncGroundElevation(tower.GroundElevationY);
+            Physics.SyncTransforms();
+
+            var plan = app.GetActivePlan();
+            float w = app.GetRoomWidth();
+            float d = app.GetRoomDepth();
+
+            var r3 = SunlightAuditUtility.EvaluateActiveFloorSunlight(sun, plan, w, d, 2, 40, 30f);
+
+            tower.SetActiveFloor(31); // Floor 32 (0-based 31)
+            society.SyncGroundElevation(tower.GroundElevationY);
+            Physics.SyncTransforms();
+
+            var r32 = SunlightAuditUtility.EvaluateActiveFloorSunlight(sun, plan, w, d, 31, 40, 30f);
+
+            if (r3 == null || r32 == null)
+            {
+                errors.Add("SunlightAuditUtility returned null result.");
+            }
+            else
+            {
+                if (r32.totalDirectSunHours <= r3.totalDirectSunHours)
+                    errors.Add($"Expected Floor 32 direct sun ({r32.totalDirectSunHours:F2}h) > Floor 3 ({r3.totalDirectSunHours:F2}h).");
+
+                if (string.IsNullOrEmpty(r3.primaryBlockerName) || r3.primaryBlockerName == "None" ||
+                    r3.primaryBlockerName.IndexOf("Tower", StringComparison.OrdinalIgnoreCase) < 0)
+                    errors.Add($"Expected Floor 3 primary blocker to be a neighboring Tower (e.g. Tower B), got '{r3.primaryBlockerName}'.");
+
+                if (errors.Count == 0)
+                {
+                    return $"PASS [SunAuditDelta]: Floor 3={r3.totalDirectSunHours:F1}h (Blocker: {r3.primaryBlockerName} {r3.primaryBlockedRange}) < Floor 32={r32.totalDirectSunHours:F1}h (Blocker: {r32.primaryBlockerName}).";
+                }
+            }
+        }
+        finally
+        {
+            tower.SetTowerConfig(origTotal, origActive, origStep);
+            society.ApplySocietyPreset(origPreset);
+            sun.SetCityPreset(origCity);
+            sun.SetDayOfYear(origDay);
+            sun.SetNorthOffset(origNorth);
+            sun.SetTimeOfDay(origTime);
+        }
+
+        return "FAIL [SunAuditDelta]: " + string.Join("; ", errors);
+    }
+
+    public static string RunHighFloorWalkthroughCheck()
+    {
+        if (!TryGetRuntime(out var app, out _, out var tower, out var society, out var wt, out string err))
+            return "FAIL [HighFloorWalkthrough]: " + err;
+
+        var errors = new List<string>();
+        int origTotal = tower.TotalFloors;
+        int origActive = tower.ActiveFloorIndex;
+        float origStep = tower.FloorToFloorHeight;
+        string origPreset = society.ActivePreset;
+
+        try
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+
+            society.ApplySocietyPreset("HighRiseSociety");
+            tower.SetTowerConfig(40, 24, 3.0f); // Floor 25 of 40
+            society.SyncGroundElevation(tower.GroundElevationY);
+
+            if (Mathf.Abs(tower.GroundElevationY - (-72.2f)) > 0.05f)
+                errors.Add($"Expected GroundElevationY ~ -72.2m at Floor 25, got {tower.GroundElevationY:F2}m.");
+
+            app.EnterWalkthrough();
+            if (app.CurrentCameraMode != InteriorPrototype.CameraMode.Walkthrough || !wt.IsActive)
+                errors.Add("Failed to enter Walkthrough mode.");
+
+            // All stacked floors + RoofParapet must be ShadowCastingMode.On; HighlightRing OFF
+            int checkedFloors = 0;
+            bool checkedRoof = false;
+            if (tower.TowerRoot != null)
+            {
+                foreach (Transform child in tower.TowerRoot)
+                {
+                    if (child.name.StartsWith("Floor_", StringComparison.Ordinal))
+                    {
+                        checkedFloors++;
+                        var mr = child.GetComponent<MeshRenderer>();
+                        if (mr != null && mr.shadowCastingMode != ShadowCastingMode.On)
+                            errors.Add($"{child.name} expected ShadowCastingMode.On in Walkthrough, got {mr.shadowCastingMode}.");
+                    }
+                    else if (child.name == "RoofParapet")
+                    {
+                        checkedRoof = true;
+                        var mr = child.GetComponent<MeshRenderer>();
+                        if (mr != null && mr.shadowCastingMode != ShadowCastingMode.On)
+                            errors.Add($"RoofParapet expected ShadowCastingMode.On in Walkthrough, got {mr.shadowCastingMode}.");
+                    }
+                    else if (child.name == "ActiveFloorHighlightRing")
+                    {
+                        var mr = child.GetComponent<MeshRenderer>();
+                        if (mr != null && mr.enabled)
+                            errors.Add("ActiveFloorHighlightRing should be OFF in Walkthrough.");
+                    }
+                }
+            }
+            if (checkedFloors != 39)
+                errors.Add($"Expected 39 stacked floors checked in Walkthrough, got {checkedFloors}.");
+            if (!checkedRoof)
+                errors.Add("RoofParapet not found under TowerStackRoot.");
+
+            // Verify fall-guard triggers at y < -2.5f (preserve lastSafePosition on active floor)
+            if (wt.Character != null)
+            {
+                var cc = wt.Character;
+                cc.enabled = false;
+                cc.transform.position = new Vector3(0f, -3.0f, 0f);
+                cc.enabled = true;
+
+                var handleMove = typeof(WalkthroughController).GetMethod("HandleMovement", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (handleMove != null)
+                {
+                    handleMove.Invoke(wt, new object[] { true });
+                    float rescuedY = cc.transform.position.y;
+                    if (rescuedY < -0.5f)
+                        errors.Add($"Fall-guard did not rescue player from y=-3.0f (still at y={rescuedY:F2}).");
+                }
+                else
+                {
+                    errors.Add("Could not locate WalkthroughController.HandleMovement to verify fall-guard.");
+                }
+            }
+            else
+            {
+                errors.Add("WalkthroughController.Character is null.");
+            }
+
+            app.ExitWalkthrough();
+            if (app.CurrentCameraMode != InteriorPrototype.CameraMode.Orbit || app.IsWalkthroughActive)
+                errors.Add($"ExitWalkthrough did not return cleanly to Orbit (mode={app.CurrentCameraMode}).");
+        }
+        finally
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            tower.SetTowerConfig(origTotal, origActive, origStep);
+            society.ApplySocietyPreset(origPreset);
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [HighFloorWalkthrough]: " + string.Join("; ", errors);
+
+        return "PASS [HighFloorWalkthrough]: Floor 25/40 GroundY=-72.2m, all 39 floors + RoofParapet On, HighlightRing OFF, fall-guard rescues at y<-2.5m, exited cleanly.";
+    }
+
+    public static string RunTowerOverviewToggleCheck()
+    {
+        if (!TryGetRuntime(out var app, out _, out var tower, out var society, out _, out string err))
+            return "FAIL [TowerOverview]: " + err;
+
+        var errors = new List<string>();
+        int origTotal = tower.TotalFloors;
+        int origActive = tower.ActiveFloorIndex;
+        float origStep = tower.FloorToFloorHeight;
+        string origPreset = society.ActivePreset;
+
+        try
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+            app.SetTopDownView(false);
+
+            society.ApplySocietyPreset("HighRiseSociety");
+            tower.SetTowerConfig(40, 9, 3.0f); // Floor 10 of 40
+
+            // Enter TowerOverview
+            app.EnterTowerOverview();
+            if (app.CurrentCameraMode != InteriorPrototype.CameraMode.TowerOverview || !app.IsTowerOverviewActive)
+                errors.Add($"EnterTowerOverview failed (mode={app.CurrentCameraMode}).");
+
+            var urp = GetActiveUrpAsset();
+            if (urp == null)
+                errors.Add("Active UniversalRenderPipelineAsset is null.");
+            else if (Mathf.Abs(urp.shadowDistance - 350f) > 0.5f)
+                errors.Add($"TowerOverview URP shadowDistance expected 350f, got {urp.shadowDistance:F1}f.");
+
+            // Check ceiling On
+            var ceilings = app.GetCeilingRenderers();
+            if (ceilings != null && ceilings.Count > 0 && (!ceilings[0].enabled || ceilings[0].shadowCastingMode != ShadowCastingMode.On))
+                errors.Add("Active ceiling renderer not On in TowerOverview.");
+
+            // Check all stacked floors On & Highlight Ring On
+            bool highlightOn = false;
+            if (tower.TowerRoot != null)
+            {
+                foreach (Transform child in tower.TowerRoot)
+                {
+                    var mr = child.GetComponent<MeshRenderer>();
+                    if (mr == null) continue;
+                    if (child.name.StartsWith("Floor_", StringComparison.Ordinal) || child.name == "RoofParapet")
+                    {
+                        if (mr.shadowCastingMode != ShadowCastingMode.On)
+                            errors.Add($"{child.name} expected ShadowCastingMode.On in TowerOverview, got {mr.shadowCastingMode}.");
+                    }
+                    else if (child.name == "ActiveFloorHighlightRing")
+                    {
+                        highlightOn = mr.enabled;
+                    }
+                }
+            }
+            if (!highlightOn)
+                errors.Add("ActiveFloorHighlightRing was NOT enabled in TowerOverview.");
+
+            // Exit TowerOverview -> Orbit at Y=0, upper floors ShadowsOnly, URP shadowDistance == 180f
+            app.ExitTowerOverview();
+            if (app.CurrentCameraMode != InteriorPrototype.CameraMode.Orbit || app.IsTowerOverviewActive)
+                errors.Add($"ExitTowerOverview did not return to Orbit (mode={app.CurrentCameraMode}).");
+
+            if (urp != null && Mathf.Abs(urp.shadowDistance - 180f) > 0.5f)
+                errors.Add($"Orbit URP shadowDistance expected 180f after exit, got {urp.shadowDistance:F1}f.");
+
+            if (tower.TowerRoot != null)
+            {
+                foreach (Transform child in tower.TowerRoot)
+                {
+                    var mr = child.GetComponent<MeshRenderer>();
+                    if (mr == null) continue;
+                    if (child.name.StartsWith("Floor_", StringComparison.Ordinal) && int.TryParse(child.name.Substring(6), out int floorNum))
+                    {
+                        if (floorNum - 1 > 9 && mr.shadowCastingMode != ShadowCastingMode.ShadowsOnly)
+                            errors.Add($"{child.name} not restored to ShadowsOnly after exiting TowerOverview.");
+                    }
+                    else if (child.name == "ActiveFloorHighlightRing" && mr.enabled)
+                    {
+                        errors.Add("ActiveFloorHighlightRing stayed enabled after exiting TowerOverview.");
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+            tower.SetTowerConfig(origTotal, origActive, origStep);
+            society.ApplySocietyPreset(origPreset);
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [TowerOverview]: " + string.Join("; ", errors);
+
+        return "PASS [TowerOverview]: Enter sets all floors+ceiling On, HighlightRing On, URP shadowDistance=350m; Exit restores Orbit Y=0, upper floors ShadowsOnly, URP shadowDistance=180m.";
+    }
+
+    public static string RunSaveLoadAndCompatCheck()
+    {
+        if (!TryGetRuntime(out var app, out _, out var tower, out var society, out _, out string err))
+            return "FAIL [SaveLoadCompat]: " + err;
+
+        var errors = new List<string>();
+        string initialJson = app.CaptureProject();
+
+        try
+        {
+            if (app.IsWalkthroughActive) app.ExitWalkthrough();
+            if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+
+            // 1. Save v4 JSON with 40 floors, Floor 15 (index 14), HighRiseSociety
+            tower.SetTowerConfig(40, 14, 3.1f);
+            society.ApplySocietyPreset("HighRiseSociety");
+            var expectedBuildings = society.ExportBuildings();
+
+            string v4Json = app.CaptureProject();
+            var parsed = app.ParseProject(v4Json, false);
+            if (parsed == null || parsed.version != 4 || parsed.environment == null)
+            {
+                errors.Add("Captured Phase 3 v4 JSON invalid.");
+            }
+            else
+            {
+                // Mutate away
+                tower.SetTowerConfig(3, 0, 2.8f);
+                society.ApplySocietyPreset("ClearPlot");
+
+                // Reload
+                app.RestoreProject(parsed);
+
+                if (tower.TotalFloors != 40)
+                    errors.Add($"RestoreProject TotalFloors expected 40, got {tower.TotalFloors}.");
+                if (tower.ActiveFloorIndex != 14)
+                    errors.Add($"RestoreProject ActiveFloorIndex expected 14, got {tower.ActiveFloorIndex}.");
+                if (Mathf.Abs(tower.FloorToFloorHeight - 3.1f) > 0.01f)
+                    errors.Add($"RestoreProject FloorToFloorHeight expected 3.1, got {tower.FloorToFloorHeight:F2}.");
+                if (society.ActivePreset != "HighRiseSociety")
+                    errors.Add($"RestoreProject societyPreset expected HighRiseSociety, got '{society.ActivePreset}'.");
+
+                var restoredBuildings = society.ExportBuildings();
+                if (restoredBuildings.Count != expectedBuildings.Count)
+                    errors.Add($"RestoreProject societyBuildings count expected {expectedBuildings.Count}, got {restoredBuildings.Count}.");
+            }
+
+            // 2. Older Phase 1/2 v4 JSON (no societyBuildings, no societyPreset, no totalFloors)
+            string legacyV4Json = "{\"version\":4,\"items\":[],\"surfaces\":[],\"environment\":{\"latitude\":18.5204,\"longitude\":73.8567,\"timezoneOffsetHours\":5.5,\"dayOfYear\":172,\"timeOfDayHours\":9.5,\"northOffsetDegrees\":0,\"cityPreset\":\"Pune\"}}";
+            var parsedLegacy = app.ParseProject(legacyV4Json, false);
+            if (parsedLegacy == null)
+            {
+                errors.Add("Legacy Phase 1/2 v4 JSON failed to parse.");
+            }
+            else
+            {
+                app.RestoreProject(parsedLegacy);
+                if (tower.TotalFloors != 1)
+                    errors.Add($"Legacy v4 compat expected TotalFloors=1, got {tower.TotalFloors}.");
+                if (tower.ActiveFloorIndex != 0)
+                    errors.Add($"Legacy v4 compat expected ActiveFloorIndex=0, got {tower.ActiveFloorIndex}.");
+                if (society.ActivePreset != "ClearPlot")
+                    errors.Add($"Legacy v4 compat expected societyPreset='ClearPlot', got '{society.ActivePreset}'.");
+                if (society.ExportBuildings().Count != 0)
+                    errors.Add($"Legacy v4 compat expected 0 society buildings, got {society.ExportBuildings().Count}.");
+            }
+        }
+        finally
+        {
+            var initial = app.ParseProject(initialJson, false);
+            if (initial != null) app.RestoreProject(initial);
+        }
+
+        if (errors.Count > 0)
+            return "FAIL [SaveLoadCompat]: " + string.Join("; ", errors);
+
+        return "PASS [SaveLoadCompat]: v4 40-floor + HighRiseSociety roundtrip exact; legacy Phase 1/2 v4 JSON restores cleanly as 1-floor ClearPlot.";
+    }
+
+    public static string PrepareScreenshotState(string stateName)
+    {
+        if (!TryGetRuntime(out var app, out var sun, out var tower, out var society, out var wt, out string err))
+            return "FAIL [Screenshot]: " + err;
+
+        sun.ToggleAnimation(false);
+        sun.SetCityPreset(DefaultCity);
+        sun.SetDayOfYear(SummerSolsticeDay);
+        sun.SetNorthOffset(0f);
+
+        switch (stateName)
+        {
+            case "TowerOverview_40Floors_HighRiseSociety":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+                app.GeneratePlan(Phase2VerifyTools.BuildTraced09mDoorBalconyPlan());
+                society.ApplySocietyPreset("HighRiseSociety");
+                tower.SetTowerConfig(40, 14, 3.0f); // Floor 15 highlighted
+                society.SyncGroundElevation(tower.GroundElevationY);
+                sun.SetTimeOfDay(9.0f);
+                app.EnterTowerOverview();
+                break;
+
+            case "Orbit_Floor10_40_ShadowsOnly":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+                app.GeneratePlan(Phase2VerifyTools.BuildTraced09mDoorBalconyPlan());
+                society.ApplySocietyPreset("HighRiseSociety");
+                tower.SetTowerConfig(40, 9, 3.0f); // Floor 10 of 40
+                society.SyncGroundElevation(tower.GroundElevationY);
+                sun.SetTimeOfDay(10.0f);
+                app.SetTopDownView(false);
+                break;
+
+            case "SunAudit_0900_Floor3_Shaded":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+                app.GeneratePlan(Phase2VerifyTools.BuildTraced09mDoorBalconyPlan());
+                society.ApplySocietyPreset("HighRiseSociety");
+                tower.SetTowerConfig(40, 2, 3.0f); // Floor 3 of 40
+                society.SyncGroundElevation(tower.GroundElevationY);
+                sun.SetTimeOfDay(9.0f);
+                app.SetTopDownView(false);
+                break;
+
+            case "SunAudit_0900_Floor32_Sunlit":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+                app.GeneratePlan(Phase2VerifyTools.BuildTraced09mDoorBalconyPlan());
+                society.ApplySocietyPreset("HighRiseSociety");
+                tower.SetTowerConfig(40, 31, 3.0f); // Floor 32 of 40
+                society.SyncGroundElevation(tower.GroundElevationY);
+                sun.SetTimeOfDay(9.0f);
+                app.SetTopDownView(false);
+                break;
+
+            case "Walkthrough_Floor25_40_Balcony":
+                if (app.IsWalkthroughActive) app.ExitWalkthrough();
+                if (app.IsTowerOverviewActive) app.ExitTowerOverview();
+                app.GeneratePlan(Phase2VerifyTools.BuildTraced09mDoorBalconyPlan());
+                society.ApplySocietyPreset("HighRiseSociety");
+                tower.SetTowerConfig(40, 24, 3.0f); // Floor 25 of 40
+                society.SyncGroundElevation(tower.GroundElevationY);
+                sun.SetTimeOfDay(9.5f);
+                app.EnterWalkthrough();
+                wt.TeleportTo(new Vector3(-1.0f, 0.02f, 3.85f), 25f, 22f); // On north balcony looking out over Central Park & Tower B/C
+                break;
+
+            default:
+                return "FAIL [Screenshot]: Unknown state " + stateName;
+        }
+
+        var audit = SunlightAuditUtility.EvaluateActiveFloorSunlight(sun, app.GetActivePlan(), app.GetRoomWidth(), app.GetRoomDepth(), tower.ActiveFloorIndex, tower.TotalFloors, 30f);
+        return $"STATE [{stateName}]: mode={app.CurrentCameraMode}, floor={tower.ActiveFloorIndex + 1}/{tower.TotalFloors}, groundY={tower.GroundElevationY:F1}m, t={sun.TimeOfDayHours:F1}h, audit='{audit.summaryText}'";
+    }
+
+    static bool TryGetRuntime(
+        out InteriorPrototype app,
+        out SunlightController sun,
+        out TowerStacker tower,
+        out SocietyLayoutController society,
+        out WalkthroughController wt,
+        out string error)
+    {
+        app = UnityEngine.Object.FindAnyObjectByType<InteriorPrototype>();
+        sun = UnityEngine.Object.FindAnyObjectByType<SunlightController>();
+        tower = app != null ? app.GetTowerStacker() : UnityEngine.Object.FindAnyObjectByType<TowerStacker>();
+        society = app != null ? app.GetSocietyController() : UnityEngine.Object.FindAnyObjectByType<SocietyLayoutController>();
+        wt = UnityEngine.Object.FindAnyObjectByType<WalkthroughController>();
+
+        if (app == null) { error = "InteriorPrototype not found in scene."; return false; }
+        if (sun == null) { error = "SunlightController not found in scene."; return false; }
+        if (tower == null) { error = "TowerStacker not found in scene."; return false; }
+        if (society == null) { error = "SocietyLayoutController not found in scene."; return false; }
+        if (wt == null) { error = "WalkthroughController not found in scene."; return false; }
+        error = null;
+        return true;
+    }
+
+    static float FindActiveFloorY()
+    {
+        foreach (var sc in UnityEngine.Object.FindObjectsByType<InteriorPrototype.SurfaceClassifier>())
+        {
+            if (sc != null && sc.gameObject.activeInHierarchy && sc.category == InteriorPrototype.SurfaceCategory.Floor)
+            {
+                var col = sc.GetComponent<Collider>();
+                if (col != null) return col.bounds.max.y;
+                return sc.elevation;
+            }
+        }
+        return float.NaN;
+    }
+
+    static UniversalRenderPipelineAsset GetActiveUrpAsset()
+    {
+        var rp = QualitySettings.renderPipeline ?? GraphicsSettings.currentRenderPipeline;
+        return rp as UniversalRenderPipelineAsset;
     }
 }
 

@@ -24,10 +24,11 @@ public partial class InteriorPrototype
         public float walkthroughEyeHeight = 1.60f;
         public float indoorAmbientMultiplier = 1f;
 
-        // Reserved for Phase 3 (Tower Stacker)
+        // Phase 3: Tower Stacker & Society Massing
         public int totalFloors = 1;
         public int activeFloorIndex = 0;        // 0-based (0 = Ground / 1st floor)
         public float floorToFloorHeight = 3.0f;
+        public string societyPreset = "ClearPlot";
 
         // Reserved for Phase 4 (250m Map Surroundings)
         public bool surroundingsEnabled = false;
@@ -42,6 +43,7 @@ public partial class InteriorPrototype
         public List<ItemData> items = new List<ItemData>();
         public List<SurfaceState> surfaces = new List<SurfaceState>();
         public SiteEnvironmentData environment = new SiteEnvironmentData();
+        public List<SocietyLayoutController.SocietyBuildingData> societyBuildings = new List<SocietyLayoutController.SocietyBuildingData>();
     }
     FloorPlanEditor.Plan activeLayout;
     readonly List<string> undoStates = new List<string>();
@@ -102,6 +104,8 @@ public partial class InteriorPrototype
         var sun = GetComponent<SunlightController>();
         var lc = GetLightingController();
         var wt = GetWalkthroughController();
+        var ts = GetTowerStacker();
+        var soc = GetSocietyController();
         var env = sun != null ? sun.ExportState() : new SiteEnvironmentData();
         if (lc != null)
         {
@@ -113,10 +117,21 @@ public partial class InteriorPrototype
         {
             env.walkthroughEyeHeight = wt.EyeHeight;
         }
+        if (ts != null)
+        {
+            env.totalFloors = ts.TotalFloors;
+            env.activeFloorIndex = ts.ActiveFloorIndex;
+            env.floorToFloorHeight = ts.FloorToFloorHeight;
+        }
+        if (soc != null)
+        {
+            env.societyPreset = soc.ActivePreset;
+        }
         var state = new ProjectData
         {
             layout = HasCustomLayout(activeLayout) ? activeLayout : null,
-            environment = env
+            environment = env,
+            societyBuildings = soc != null ? soc.ExportBuildings() : new List<SocietyLayoutController.SocietyBuildingData>()
         };
         var ids = new HashSet<string>();
         foreach (var it in items)
@@ -210,9 +225,12 @@ public partial class InteriorPrototype
             ? def.walkthroughEyeHeight
             : Mathf.Clamp(env.walkthroughEyeHeight, 1.45f, 1.85f);
         env.indoorAmbientMultiplier = SanitizeFinite(env.indoorAmbientMultiplier, def.indoorAmbientMultiplier, 0f, 2f);
-        env.totalFloors = Mathf.Clamp(env.totalFloors, 1, 60);
+        env.totalFloors = Mathf.Clamp(env.totalFloors, 1, 40);
         env.activeFloorIndex = Mathf.Clamp(env.activeFloorIndex, 0, env.totalFloors - 1);
-        env.floorToFloorHeight = SanitizeFinite(env.floorToFloorHeight, def.floorToFloorHeight, 2f, 6f);
+        env.floorToFloorHeight = (!float.IsFinite(env.floorToFloorHeight) || env.floorToFloorHeight <= 0f)
+            ? def.floorToFloorHeight
+            : Mathf.Clamp(env.floorToFloorHeight, 2.6f, 4.5f);
+        if (string.IsNullOrEmpty(env.societyPreset)) env.societyPreset = def.societyPreset;
         env.surroundingsRadiusMeters = SanitizeFinite(env.surroundingsRadiusMeters, def.surroundingsRadiusMeters, 10f, 2000f);
     }
 
@@ -222,6 +240,24 @@ public partial class InteriorPrototype
         if (state == null || (state.version != 3 && state.version != 4) || state.items == null || state.surfaces == null) throw new Exception("Unsupported or incomplete project file.");
         if (state.environment == null) state.environment = new SiteEnvironmentData();
         SanitizeEnvironment(state.environment);
+        if (state.societyBuildings == null) state.societyBuildings = new List<SocietyLayoutController.SocietyBuildingData>();
+        for (int i = state.societyBuildings.Count - 1; i >= 0; i--)
+        {
+            var b = state.societyBuildings[i];
+            if (b == null) { state.societyBuildings.RemoveAt(i); continue; }
+            if (string.IsNullOrEmpty(b.id)) b.id = Guid.NewGuid().ToString("N");
+            if (string.IsNullOrEmpty(b.label)) b.label = "Tower";
+            if (string.IsNullOrEmpty(b.kind)) b.kind = "Tower";
+            b.offsetXZ = new Vector2(
+                SanitizeFinite(b.offsetXZ.x, 0f, -500f, 500f),
+                SanitizeFinite(b.offsetXZ.y, 0f, -500f, 500f));
+            b.width = SanitizeFinite(b.width, 20f, 2f, 200f);
+            b.depth = SanitizeFinite(b.depth, 16f, 2f, 200f);
+            b.floors = Mathf.Clamp(b.floors, 1, 60);
+            b.floorHeight = SanitizeFinite(b.floorHeight, 3.0f, 2.4f, 6.0f);
+            b.rotationY = float.IsFinite(b.rotationY) ? Mathf.Repeat(b.rotationY, 360f) : 0f;
+            if (!Finite(b.color)) b.color = new Color(0.86f, 0.83f, 0.78f);
+        }
         if (state.layout != null)
         {
             if (state.layout.floorAreas == null) state.layout.floorAreas = new List<FloorPlanEditor.FloorArea>();
@@ -485,6 +521,26 @@ public partial class InteriorPrototype
         if (wt != null && state.environment != null)
         {
             wt.SetEyeHeight(state.environment.walkthroughEyeHeight);
+        }
+        var ts = GetTowerStacker();
+        if (ts != null && state.environment != null)
+        {
+            ts.SetTowerConfig(state.environment.totalFloors, state.environment.activeFloorIndex, state.environment.floorToFloorHeight);
+            ts.ApplyVisibilityForMode(CurrentCameraMode);
+        }
+        var soc = GetSocietyController();
+        if (soc != null)
+        {
+            string presetName = state.environment != null ? state.environment.societyPreset : "ClearPlot";
+            if (state.societyBuildings != null && state.societyBuildings.Count > 0)
+            {
+                soc.ImportBuildings(state.societyBuildings, presetName);
+            }
+            else
+            {
+                soc.ApplySocietyPreset(presetName);
+            }
+            if (ts != null) soc.SyncGroundElevation(ts.GroundElevationY);
         }
 
         wallsVisible = true;
