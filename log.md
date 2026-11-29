@@ -776,3 +776,42 @@ User requested:
 - **High-Floor Walkthrough (Floor 25/40, `HighRiseSociety`):** `GroundElevationY = -72.2m`, all 39 stacked floors + `RoofParapet` visible (`On`), fall-guard rescues at `y < -2.5f`, clean exit to Orbit.
 - **TowerOverview Toggle:** Enter sets all floors + ceiling `On`, Highlight Ring `On`, URP `shadowDistance = 350f`; Exit restores Orbit at `Y = 0`, upper floors `ShadowsOnly`, URP `shadowDistance = 180f`.
 - **Save/Load & Backward Compatibility:** v4 40-floor + `HighRiseSociety` roundtrip exact; legacy Phase 1/2 v4 JSON restores cleanly as 1-floor `ClearPlot`.
+
+
+---
+
+## [Phase 4] Map Pin to 250m Real-World Surrounding Context (Buildings, Parks & Shadow Obstruction)
+
+**Date:** 2026-11-30  
+**Branch:** `phase-4/real-world-surroundings`  
+**Status:** Completed & Verified in Unity 6000.5.6f1 Play Mode (0 Errors, 0 Warnings)
+
+### Files Added / Modified
+- **Packages (`InteriorPrototype/Packages/manifest.json`):**
+  - Added `com.unity.nuget.newtonsoft-json` (`3.2.1` -> `3.2.2` resolved) for Overpass/Nominatim JSON parsing, plus built-in `com.unity.modules.unitywebrequest` and `com.unity.modules.unitywebrequesttexture`.
+- **Created:**
+  - `InteriorPrototype/Assets/Scripts/GeoMath.cs` — Local tangent-plane `(lat, lon) ↔ (x, z)` meters (`East=+X`, `North=+Z`), Slippy Map tile math & exact local meter bounds (`TileBoundsToLocalRect`), Google Maps URL & coordinate parser (`TryParseLocationInput`), polygon area/centroid/point-in-polygon/rect-overlap (`PolygonOverlapsRect`), and timezone estimator (`EstimateTimezoneOffsetHours`, snapping India to `5.5h`).
+  - `InteriorPrototype/Assets/Scripts/PolygonExtruder.cs` — Pure C# CCW polygon cleaner, 2D ear-clipping triangulator (`Triangulate`) for non-convex L/U-shaped footprints, extruded 3D prism mesh builder (`BuildExtrudedPrism`) with flat roof + split-normal side quads, flat area mesh builder (`BuildFlatAreaMesh`), and road ribbon builder (`BuildRoadRibbonMesh`).
+  - `InteriorPrototype/Assets/Scripts/OsmDataClient.cs` — Consolidated async Overpass API client with failover mirrors, Nominatim place search, `Application.persistentDataPath/GeoCache/` disk cache, smart Indian building height estimator (`height` -> `building:levels` -> type/area heuristic), and offline sample loader (`PuneBaner`, `BengaluruWhitefield`).
+  - `InteriorPrototype/Assets/Resources/GeoSamples/sample_pune_baner.json` & `sample_bengaluru_whitefield.json` — Bundled offline Overpass JSON datasets with realistic Indian towers, concave wings, multipolygon relations, parks, water bodies, roads, and origin-plot overlap test footprints.
+  - `InteriorPrototype/Assets/Scripts/MapTileGroundBuilder.cs` — Downloads, PNG-caches, and stitches a 5×5 zoom-17/18 tile grid (`CleanMap` CartoDB Positron, `Satellite` Esri World Imagery, or offline `ClayOnly` disc) with radial horizon fade aligned under `GeoContextRoot`.
+  - `InteriorPrototype/Assets/Scripts/GeoContextController.cs` — Headless orchestrator (`ISurroundingsProvider`, `OsmBuildingHandle`, `GeoContextSummary`) mounting `GeoContextRoot` under `SocietyLayoutController.GroundAnchor`, syncing `-NorthOffsetDegrees` rotation with `SunlightController`, enforcing origin-plot clipping (`+2.0m` clearance), extruding OSM buildings onto Layer 2 (`Ignore Raycast` / `SunlightAuditUtility.ObstructionLayerMask`), scattering deterministic low-poly trees in parks, and managing click-to-edit floor/hide overrides.
+  - `InteriorPrototype/Assets/Editor/Phase4VerifyTools.cs` — `[MenuItem("Tools/Phase 4/Verify 250m Geo Surroundings")]` and live Play Mode verification & screenshot suite.
+- **Modified:**
+  - `InteriorPrototype/Assets/Scripts/SocietyLayoutController.cs` — Added `SocietyBuildingData.isPresetBuilding` and `SetManualPresetVisible(bool)` to hide preset towers when real-world Geo context is active while keeping `GroundAnchor` shared and preserving custom user-placed towers.
+  - `InteriorPrototype/Assets/Scripts/InteriorPrototype.cs` — Auto-attached `MapTileGroundBuilder` & `GeoContextController`, added `GetGeoContextController()`, `OnSurroundingBuildingSelected`, Layer 2 click-to-select (`< 6px` drag) in `TowerOverview`, and `NotifyArchitectureRebuilt()` -> `ReapplyPlotClipping()`.
+  - `InteriorPrototype/Assets/Scripts/InteriorPrototype.Project.cs` — Added `OsmBuildingOverride { osmId, floors, hidden }`, `SiteEnvironmentData.geoMapStyle`, `SiteEnvironmentData.geoLocationLabel`, and `ProjectData.osmOverrides` (v4, backward-compatible with Phases 1–3 v4 & v3).
+  - `InteriorPrototype/Assets/Scripts/EditorUIManager.cs` — Added collapsible `Location & 250m Map` IMGUI dev panel (pointer-locked in `IsPointerOverSunDevHud`, search/URL/lat,lon load, Pune/Bengaluru offline samples, radius & ground style toggles, selected-building `-1F`/`+1F`/`+5F`/`Hide Building`, and Sunlight Audit refresh on `OnContextLoaded`/`OnOverridesChanged`).
+
+### Verification Summary (Live Unity 6000.5.6f1 Play Mode)
+- Zero compile errors, zero console errors, and zero console warnings.
+- **Verifier Fix (`GeoContextController.cs`):** Deactivated and detached old children in `DestroyChildren` before deferred `Destroy`, eliminating stale same-frame `MeshCollider` / `OsmBuildingHandle` leakage on rapid location switch or North rotation.
+- **All 8 Automated Phase 4 DoD Checks Passed:**
+  - `GeoMath`: Raw coords, `@lat,lon`, `?q=lat,lon`, `!3d...!4d...` URL parsing; 250m round-trip `maxErr = 0.00000m` (`< 0.5m`); India TZ `5.5h`.
+  - `PolygonExtruder`: Concave L-shape (`N=6`) -> `4` tris, `0` NaNs, upward roof normals.
+  - `OfflineSample`: `PuneBaner` (`17` bldgs, `2` parks, `1` origin-plot clipped, sun calibrated to `18.56°N`, `SunlightAuditUtility` detects `Solitaire Towers East (26F)`); `BengaluruWhitefield` (`15` bldgs, `2` parks, `1` clipped, `12.97°N`).
+  - `ClickToEdit`: OSM `#401017` raised `3F (9.3m)` -> `30F (93.0m)` live; `SunlightAuditUtility` dropped `2.0h` -> `1.0h`; `SetBuildingHidden(true/false)` verified.
+  - `NorthAlignment`: `NorthOffset = 45°` -> `GeoContextRoot.localRotation = 315.0°` (`-45°`, `err = 0.000°`), active unit pinned at `Y = 0`.
+  - `HighFloorWalkthroughGeo`: Floor `18/35` Walkthrough active, `GroundAnchor = -51.2m`, `GeoContextRoot worldY = -51.2m`, `17` OSM buildings & `2` parks below.
+  - `SaveLoadCompat`: v4 JSON with Geo location + `osmOverrides` (`#401008 = 28F`) + `geoMapStyle` (`ClayOnly`) + sun calibration round-tripped; legacy Phase 1–3 v4 JSON loaded cleanly.
+  - `DiskCache`: `Application.persistentDataPath/GeoCache/` path valid and writable.
